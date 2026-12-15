@@ -43,3 +43,23 @@ scripts/docker_python.sh "device=1" unsloth/experiments/v100_sft/train_sft.py \
 (so Unsloth keeps the padded path and does not try to pass packed
 `cu_seqlens` to the new kernel).  Hybrid packing is intentionally disabled in
 these experiments and must not be enabled by faking kernel-hub attributes.
+
+## Additional experiment switches
+
+- `--sampling-strategy group_by_length` with a `length` column removes most
+  padding on the padded path (measured padding ratio 1.85 -> 1.04).
+- `--pad-to-multiple N` right-pads batches to N to make shapes repeatable.
+- `--gc-every-n-layers N` uses transformers' official
+  `gradient_checkpointing_kwargs={"every_n_layers": N}`; on V100 with the
+  current GDN this OOMs for N=2 because saved activations are large.
+- `--block-compile` is **experimental** (off by default).  It keeps the
+  trainer's forced-fp32 numerical mode while enabling Unsloth's per-layer
+  torch.compile region.  With fixed padding buckets and a warm
+  `TORCHINDUCTOR_CACHE_DIR` it measured ~7.15k effective tokens/s at
+  `--pad-to-multiple 128` (steady step ~0.75s); without stable shapes every
+  new chunk count triggers 18-135s recompilation.  Do not enable it for
+  one-off short runs or without a persistent compile cache.
+
+See `reports/V100_100x_Experiments.md` for the measured A/B results and
+`reports/EXPERIMENT_LOG.md` for failed attempts (flash_attn_v100, GC off,
+baddbmm, fp16 block compile NaN, shape recompilation, etc.).

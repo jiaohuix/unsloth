@@ -195,6 +195,9 @@ def main():
     parser.add_argument("--gdn-backend", choices=["stock", "sm70_torch"], default="stock")
     parser.add_argument("--sampling-strategy", choices=["random", "group_by_length"], default="random")
     parser.add_argument("--gc-skip-every", type=int, default=0)
+    parser.add_argument("--pad-to-multiple", type=int, default=0)
+    parser.add_argument("--gc-every-n-layers", type=int, default=1)
+    parser.add_argument("--block-compile", action="store_true")
     parser.add_argument("--profile-dir", default=None)
     parser.add_argument("--phase-timing", action="store_true")
     parser.add_argument("--profile-after-steps", type=int, default=2)
@@ -310,9 +313,14 @@ def main():
             fp16=use_fp16,
             bf16=use_bf16,
             packing=args.packing,
-            pad_to_multiple_of=None,
+            pad_to_multiple_of=(args.pad_to_multiple or None),
             train_sampling_strategy=args.sampling_strategy,
             length_column_name="length",
+            gradient_checkpointing=(args.gradient_checkpointing == "standard"),
+            gradient_checkpointing_kwargs=(
+                {"every_n_layers": args.gc_every_n_layers}
+                if args.gradient_checkpointing == "standard" else None
+            ),
             disable_tqdm=True,
         ),
     )
@@ -322,6 +330,18 @@ def main():
         response_part="<|im_start|>assistant\n",
     )
     trainer.profile_phases = bool(args.profile_dir or args.phase_timing)
+    if args.block_compile:
+        # Experimental: keep the trainer's forced-float32 mode but enable block
+        # compilation (the flag is read per layer at forward time).
+        os.environ["UNSLOTH_FORCE_FLOAT32"] = "0"
+        os.environ.setdefault("UNSLOTH_BLOCK_COMPILE", "1")
+        trainer.model._unsloth_forced_float32 = False
+        for _m in trainer.model.modules():
+            if "_unsloth_forced_float32" in _m.__dict__:
+                _m.__dict__["_unsloth_forced_float32"] = False
+        from unsloth.models._block_compile import patch_block_compile
+        _wrapped = patch_block_compile(trainer.model)
+        print({"event": "block_compile", "wrapped_classes": [str(c) for c in _wrapped]}, flush=True)
 
     if args.gc_skip_every > 0:
         skipped = 0
