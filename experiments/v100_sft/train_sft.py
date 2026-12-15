@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+"""LoRA SFT training/benchmark harness for the V100/RTX3090 Unsloth study.
+
+Follows the official Unsloth Qwen3.5 recipe:
+  FastLanguageModel/FastModel -> get_peft_model -> trl.SFTTrainer(SFTConfig)
+  -> unsloth.chat_templates.train_on_responses_only(...)
+
+Only the loss masking is delegated to Unsloth's native implementation. The
+trainer subclass only counts tokens/timing and records machine-readable
+metrics; it does not change training semantics.
+"""
+import argparse
+import json
+import math
+import os
+import random
+import subprocess
+import time
+
+import unsloth  # must be imported before transformers
+import torch
+from datasets import Dataset
+from trl import SFTConfig, SFTTrainer
+from transformers import TrainerCallback
+
+from unsloth import FastLanguageModel
+from unsloth.chat_templates import train_on_responses_only
+
+
+def percentile(values, p):
+    if not values:
+        return None
+    values = sorted(values)
+    k = (len(values) - 1) * p
+    f = int(k)
+    c = min(f + 1, len(values) - 1)
+    return values[f] + (values[c] - values[f]) * (k - f)
+
+
+def git_commit(path):
+    try:
+        return subprocess.run(
+            ["git", "-C", path, "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout.strip()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+class CountingSFTTrainer(SFTTrainer):
+    """SFTTrainer that records non-padding/supervised tokens and timings."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.token_counter = 0
+        self.padded_token_counter = 0
+        self.supervised_counter = 0
+        self.micro_counter = 0
+        self.micro_times = []
+        self.optimizer_times = []
+        self.nan_micro_steps = 0
+        self.step_end_times = []
+        self.fwd_times = []
+        self.bwd_times = []
+
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        if "attention_mask" in inputs:
+            self.token_counter += int(inputs["attention_mask"].sum().item())
+        elif "input_ids" in inputs:
+            self.token_counter += int(inputs["input_ids"].numel())
+        if "input_ids" in inputs:
+            self.padded_token_counter += int(inputs["input_ids"].numel())
+        if "labels" in inputs:
+            self.supervised_counter += int((inputs["labels"] != -100).sum().item())
+        self.micro_counter += 1
+        t0 = time.perf_counter()
+        if getattr(self, "profile_phases", False):
+            from torch.profiler import record_function
+
+            cp_context, prep_inputs = self._prepare_context_parallel_inputs(model, inputs)
+            with cp_context():
+                model.train()
+                prep_inputs = self._prepare_inputs(prep_inputs)
+                ev_f0 = torch.cuda.Event(enable_timing=True)
+                ev_f1 = torch.cuda.Event(enable_timing=True)
+                ev_b0 = torch.cuda.Event(enable_timing=True)
+                ev_b1 = torch.cuda.Event(enable_timing=True)
+                torch.cuda.synchronize()
+                ev_f0.record()
+                with record_function("FORWARD"), self.compute_loss_context_manager():
+                    loss = self.compute_loss(model, prep_inputs, num_items_in_batch=num_items_in_batch)
+                ev_f1.record()
+                torch.cuda.synchronize()
+                self.fwd_times.append(ev_f0.elapsed_time(ev_f1) / 1000.0)
+                if (
+                    not self.model_accepts_loss_kwargs or num_items_in_batch is None
+                ) and self.compute_loss_func is None:
+                    loss = loss / self.current_gradient_accumulation_steps
+                ev_b0.record()
+                with record_function("BACKWARD"):
+                    self.accelerator.backward(loss)
+                ev_b1.record()
+                torch.cuda.synchronize()
+                self.bwd_times.append(ev_b0.elapsed_time(ev_b1) / 1000.0)
+                out = loss.detach()
+        else:
+            try:
+                out = super().training_step(model, inputs, num_items_in_batch)
+            except TypeError:
+                out = super().training_step(model, inputs)
+        self.micro_times.append(time.perf_counter() - t0)
+        if torch.is_tensor(out) and not torch.isfinite(out).all():
+            self.nan_micro_steps += 1
+        return out
+
+    def optimizer_step(self, *args, **kwargs):
+        t0 = time.perf_counter()
+        out = super().optimizer_step(*args, **kwargs)
+        self.optimizer_times.append(time.perf_counter() - t0)
+        return out
+
+
+class BudgetCallback(TrainerCallback):
+    def __init__(self, max_tokens):
+        self.max_tokens = max_tokens
+        self.stop_reason = None
+        self.trainer = None
+
+    def on_step_end(self, args, state, control, **kwargs):
+        trainer = kwargs.get("trainer") or self.trainer
+        if trainer is not None:
+            trainer.step_end_times.append(time.time())
+        if trainer is not None and self.max_tokens and trainer.token_counter >= self.max_tokens:
+            self.stop_reason = "max_tokens"
+            control.should_training_stop = True
+        return control
+
+
+def load_text_dataset(path, tokenizer, max_seq_len, limit=None):
+    texts = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            texts.append(
+                tokenizer.apply_chat_template(
+                    row["messages"], tokenize=False, add_generation_prompt=False
+                )
+            )
+            if limit and len(texts) >= limit:
+                break
+    # Tokenized lengths (truncated like SFTConfig max_length) for budget planning.
+    lengths = []
+    for text in texts:
+        ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+        lengths.append(min(len(ids), max_seq_len))
+    return Dataset.from_dict({"text": texts, "length": lengths}), lengths
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", default="/models/Qwen3.5-0.8B")
+    parser.add_argument("--task", default="gsm8k")
+    parser.add_argument("--train-file", default=None)
+    parser.add_argument("--output-dir", default=None)
+    parser.add_argument("--dtype", choices=["fp16", "bf16", "auto"], default="auto")
+    parser.add_argument("--max-seq-len", type=int, default=1024)
+    parser.add_argument("--micro-batch", type=int, default=1)
+    parser.add_argument("--grad-accum", type=int, default=16)
+    parser.add_argument("--lora-r", type=int, default=16)
+    parser.add_argument("--lora-alpha", type=int, default=32)
+    parser.add_argument("--lora-dropout", type=float, default=0.0)
+    parser.add_argument(
+        "--target-modules",
+        default="q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj,in_proj_qkv,in_proj_z,out_proj",
+    )
+    parser.add_argument("--lr", type=float, default=2e-4)
+    parser.add_argument("--weight-decay", type=float, default=0.001)
+    parser.add_argument("--warmup-steps", type=int, default=5)
+    parser.add_argument("--lr-scheduler-type", default="linear")
+    parser.add_argument("--optimizer", choices=["adamw_torch", "adamw_8bit"], default="adamw_8bit")
+    parser.add_argument("--gradient-checkpointing", choices=["unsloth", "standard", "off"], default="unsloth")
+    parser.add_argument("--seed", type=int, default=3407)
+    parser.add_argument("--max-optimizer-steps", type=int, default=1000)
+    parser.add_argument("--max-tokens", type=int, default=3_000_000)
+    parser.add_argument("--max-epochs", type=int, default=1)
+    parser.add_argument("--warmup-micro-steps", type=int, default=10)
+    parser.add_argument("--packing", action="store_true")
+    parser.add_argument("--max-train-examples", type=int, default=0)
+    parser.add_argument("--save-adapter", action="store_true")
+    parser.add_argument("--log-every", type=int, default=1)
+    parser.add_argument("--resume", default=None)
+    parser.add_argument("--gdn-backend", choices=["stock", "sm70_torch"], default="stock")
+    parser.add_argument("--sampling-strategy", choices=["random", "group_by_length"], default="random")
+    parser.add_argument("--gc-skip-every", type=int, default=0)
+    parser.add_argument("--profile-dir", default=None)
+    parser.add_argument("--phase-timing", action="store_true")
+    parser.add_argument("--profile-after-steps", type=int, default=2)
+    parser.add_argument("--profile-num-steps", type=int, default=1)
+    args = parser.parse_args()
+
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed_all(args.seed)
+
+    if args.dtype == "auto":
+        dtype_arg = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    else:
+        dtype_arg = {"fp16": torch.float16, "bf16": torch.bfloat16}[args.dtype]
+    use_fp16 = dtype_arg == torch.float16
+    use_bf16 = dtype_arg == torch.bfloat16
+
+    gpu = torch.cuda.current_device()
+    gpu_name = torch.cuda.get_device_name(gpu)
+    cap = torch.cuda.get_device_capability(gpu)
+    torch.cuda.reset_peak_memory_stats(gpu)
+    t_load = time.perf_counter()
+    model, tokenizer = FastLanguageModel.from_pretrained(
+        args.model,
+        max_seq_length=args.max_seq_len,
+        dtype=dtype_arg,
+        load_in_4bit=False,
+        full_finetuning=False,
+        text_only=True,
+    )
+    load_time_s = time.perf_counter() - t_load
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.padding_side = "right"
+
+    model = FastLanguageModel.get_peft_model(
+        model,
+        r=args.lora_r,
+        lora_alpha=args.lora_alpha,
+        lora_dropout=args.lora_dropout,
+        target_modules=[m.strip() for m in args.target_modules.split(",") if m.strip()],
+        use_gradient_checkpointing=(
+            False if args.gradient_checkpointing == "off"
+            else True if args.gradient_checkpointing == "standard"
+            else "unsloth"
+        ),
+        random_state=args.seed,
+        bias="none",
+        use_rslora=False,
+        loftq_config=None,
+    )
+    if args.gdn_backend == "sm70_torch":
+        import sm70_gdn
+
+        patched = sm70_gdn.patch_gdn_backend()
+        print(json.dumps({"event": "gdn_patched", "modules": patched}), flush=True)
+
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    n_trainable = sum(p.numel() for p in trainable)
+    n_total = sum(p.numel() for p in model.parameters())
+    param_info = {
+        "trainable_params": n_trainable,
+        "total_params": n_total,
+        "trainable_ratio": n_trainable / n_total,
+        "param_dtypes": {},
+        "target_modules": args.target_modules,
+    }
+    for p in model.parameters():
+        key = str(p.dtype)
+        param_info["param_dtypes"][key] = param_info["param_dtypes"].get(key, 0) + p.numel()
+    print(json.dumps({"event": "model_loaded", "load_time_s": load_time_s, **param_info}), flush=True)
+
+    train_path = args.train_file or f"data/processed/{args.task}/train.jsonl"
+    t_data = time.perf_counter()
+    dataset, lengths = load_text_dataset(
+        train_path, tokenizer, args.max_seq_len, limit=(args.max_train_examples or None)
+    )
+    data_time = time.perf_counter() - t_data
+    n_examples = len(dataset)
+    mean_len = sum(lengths) / max(n_examples, 1)
+    epochs_steps = math.ceil(n_examples / max(args.micro_batch, 1) / max(args.grad_accum, 1)) * args.max_epochs
+    budget_steps = max(1, int(args.max_tokens / max(mean_len * args.micro_batch * args.grad_accum, 1)))
+    max_steps = min(args.max_optimizer_steps, epochs_steps, budget_steps)
+    print(json.dumps({
+        "event": "data_ready", "examples": n_examples, "mean_tokens": mean_len,
+        "data_time_s": data_time, "epochs_steps": epochs_steps,
+        "budget_steps": budget_steps, "max_steps": max_steps,
+    }), flush=True)
+
+    output_dir = args.output_dir or f"results/{args.task}_train"
+    os.makedirs(output_dir, exist_ok=True)
+
+    trainer = CountingSFTTrainer(
+        model=model,
+        tokenizer=tokenizer,
+        train_dataset=dataset,
+        args=SFTConfig(
+            dataset_text_field="text",
+            max_length=args.max_seq_len,
+            per_device_train_batch_size=args.micro_batch,
+            gradient_accumulation_steps=args.grad_accum,
+            warmup_steps=args.warmup_steps,
+            max_steps=max_steps,
+            learning_rate=args.lr,
+            logging_steps=args.log_every,
+            optim=args.optimizer,
+            weight_decay=args.weight_decay,
+            lr_scheduler_type=args.lr_scheduler_type,
+            seed=args.seed,
+            output_dir=output_dir,
+            report_to="none",
+            save_strategy="no",
+            fp16=use_fp16,
+            bf16=use_bf16,
+            packing=args.packing,
+            pad_to_multiple_of=None,
+            train_sampling_strategy=args.sampling_strategy,
+            length_column_name="length",
+            disable_tqdm=True,
+        ),
+    )
+    trainer = train_on_responses_only(
+        trainer,
+        instruction_part="<|im_start|>user\n",
+        response_part="<|im_start|>assistant\n",
+    )
+    trainer.profile_phases = bool(args.profile_dir or args.phase_timing)
+
+    if args.gc_skip_every > 0:
+        skipped = 0
+        seen = 0
+        for mod in trainer.model.modules():
+            if type(mod).__name__.endswith("DecoderLayer") and hasattr(mod, "gradient_checkpointing"):
+                if seen % args.gc_skip_every == 0:
+                    mod.gradient_checkpointing = False
+                    skipped += 1
+                seen += 1
+        print(json.dumps({"event": "gc_skip_layers", "seen": seen, "skipped": skipped}), flush=True)
+
+    if args.profile_dir:
+        # Module-level record_function labels so the profiler can attribute GPU time to
+        # GDN / full attention / MLP / LM head / loss. Nested child modules are skipped.
+        from torch.profiler import record_function
+
+        def wrap_forward(module, label):
+            original = module.forward
+
+            def wrapped(*a, **kw):
+                with record_function(label):
+                    return original(*a, **kw)
+
+            module.forward = wrapped
+
+        prof_model = trainer.model
+        wrapped_count = {}
+        for name, module in prof_model.named_modules():
+            label = None
+            if name.endswith(".linear_attn"):
+                label = "UNSLOTH_GDN"
+            elif name.endswith(".self_attn"):
+                label = "UNSLOTH_ATTN"
+            elif name.endswith(".mlp"):
+                label = "UNSLOTH_MLP"
+            elif name.endswith(".lm_head") or name == "lm_head":
+                label = "UNSLOTH_LM_HEAD"
+            elif name.endswith(".embed_tokens"):
+                label = "UNSLOTH_EMBED"
+            elif name.endswith(".input_layernorm") or name.endswith(".post_attention_layernorm"):
+                label = "UNSLOTH_NORM"
+            if label:
+                wrap_forward(module, label)
+                wrapped_count[label] = wrapped_count.get(label, 0) + 1
+        print(json.dumps({"event": "profile_wrapped", "modules": wrapped_count}), flush=True)
+    budget_callback = BudgetCallback(args.max_tokens)
+    budget_callback.trainer = trainer
+    trainer.add_callback(budget_callback)
+
+    class SteadyProfilerCallback(TrainerCallback):
+        def __init__(self, out_dir, start_step, num_steps):
+            self.out_dir = out_dir
+            self.start_step = start_step
+            self.num_steps = num_steps
+            self.prof = None
+            self.table = None
+
+        def on_step_begin(self, args, state, control, **kwargs):
+            if state.global_step == self.start_step:
+                from torch.profiler import ProfilerActivity, profile
+
+                self.prof = profile(
+                    activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+                    record_shapes=False,
+                    profile_memory=False,
+                )
+                torch.cuda.synchronize()
+                self.prof.__enter__()
+
+        def on_step_end(self, args, state, control, **kwargs):
+            if self.prof is not None and state.global_step >= self.start_step + self.num_steps:
+                torch.cuda.synchronize()
+                self.prof.__exit__(None, None, None)
+                os.makedirs(self.out_dir, exist_ok=True)
+                trace_path = os.path.join(self.out_dir, "trace.json")
+                self.prof.export_chrome_trace(trace_path)
+                self.table = self.prof.key_averages().table(
+                    sort_by="cuda_time_total", row_limit=60
+                )
+                with open(os.path.join(self.out_dir, "key_averages.txt"), "w", encoding="utf-8") as f:
+                    f.write(self.table)
+                self.prof = None
+
+    if args.profile_dir:
+        trainer.add_callback(
+            SteadyProfilerCallback(
+                args.profile_dir, args.profile_after_steps, args.profile_num_steps
+            )
+        )
+    train_start_unix = time.time()
+    t_train = time.perf_counter()
+    train_out = trainer.train(resume_from_checkpoint=args.resume)
+    train_wall = time.perf_counter() - t_train
+    train_end_unix = time.time()
+    torch.cuda.synchronize(gpu)
+
+    micro_times = trainer.micro_times
+    opt_times = trainer.optimizer_times
+    timed = micro_times[args.warmup_micro_steps:] if len(micro_times) > args.warmup_micro_steps else micro_times
+    stop_reason = budget_callback.stop_reason or (
+        "max_optimizer_steps" if trainer.state.global_step >= args.max_optimizer_steps else "schedule_complete"
+    )
+    if trainer.state.global_step >= max_steps and budget_callback.stop_reason is None:
+        if max_steps == budget_steps and max_steps < args.max_optimizer_steps:
+            stop_reason = "token_budget_planned_steps"
+        elif max_steps == epochs_steps:
+            stop_reason = "max_epochs"
+        else:
+            stop_reason = "max_optimizer_steps"
+
+    log_history = list(trainer.state.log_history)
+    loss_entries = [h for h in log_history if "loss" in h]
+    step_diffs = [
+        trainer.step_end_times[i + 1] - trainer.step_end_times[i]
+        for i in range(len(trainer.step_end_times) - 1)
+    ]
+    steady_step_diffs = step_diffs[1:] if len(step_diffs) > 1 else step_diffs
+    steady_step_time = percentile(steady_step_diffs, 0.5)
+    tokens_per_optimizer_step = (
+        trainer.token_counter / trainer.state.global_step
+        if trainer.state.global_step > 0 else None
+    )
+    metrics = {
+        "config": vars(args),
+        "environment": {
+            "gpu_name": gpu_name,
+            "capability": list(cap),
+            "torch": torch.__version__,
+            "torch_cuda": torch.version.cuda,
+            "transformers": __import__("transformers").__version__,
+            "trl": __import__("trl").__version__,
+            "unsloth_path": unsloth.__file__,
+            "unsloth_version": getattr(unsloth, "__version__", None),
+            "unsloth_zoo_version": __import__("unsloth_zoo").__version__,
+            "unsloth_commit": git_commit("/work/unsloth"),
+            "force_float32": os.environ.get("UNSLOTH_FORCE_FLOAT32"),
+            "unsloth_compile_disable": os.environ.get("UNSLOTH_COMPILE_DISABLE"),
+            "matmul_allow_tf32": torch.backends.cuda.matmul.allow_tf32,
+        },
+        "param_info": param_info,
+        "load_time_s": load_time_s,
+        "data_time_s": data_time,
+        "dataset_examples": n_examples,
+        "dataset_mean_tokens": mean_len,
+        "max_steps_planned": max_steps,
+        "stop_reason": stop_reason,
+        "micro_steps": trainer.micro_counter,
+        "optimizer_steps": trainer.state.global_step,
+        "nonpad_tokens": trainer.token_counter,
+        "padded_tokens": trainer.padded_token_counter,
+        "padding_ratio": (
+            trainer.padded_token_counter / trainer.token_counter
+            if trainer.token_counter > 0 else None
+        ),
+        "supervised_tokens": trainer.supervised_counter,
+        "nan_micro_steps": trainer.nan_micro_steps,
+        "train_wall_s": train_wall,
+        "train_runtime_s": train_out.metrics.get("train_runtime"),
+        "train_start_unix": train_start_unix,
+        "train_end_unix": train_end_unix,
+        "step_end_times": trainer.step_end_times,
+        "forward_times_s": trainer.fwd_times,
+        "backward_times_s": trainer.bwd_times,
+        "micro_step_time_s": {
+            "median": percentile(timed, 0.5),
+            "p90": percentile(timed, 0.9),
+            "mean": (sum(timed) / len(timed)) if timed else None,
+            "timed_steps": len(timed),
+        },
+        "optimizer_step_time_s": {
+            "median": percentile(opt_times, 0.5),
+            "p90": percentile(opt_times, 0.9),
+        },
+        "optimizer_step_effective_s": {
+            "median_excluding_first": steady_step_time,
+            "p90_excluding_first": percentile(steady_step_diffs, 0.9),
+            "all_diffs_s": step_diffs,
+            "tokens_per_optimizer_step": tokens_per_optimizer_step,
+            "effective_tokens_per_s": (
+                tokens_per_optimizer_step / steady_step_time
+                if tokens_per_optimizer_step and steady_step_time else None
+            ),
+        },
+        "throughput": {
+            "nonpad_tokens_per_s_wall": trainer.token_counter / train_wall if train_wall > 0 else None,
+            "padded_tokens_per_s_wall": trainer.padded_token_counter / train_wall if train_wall > 0 else None,
+            "supervised_tokens_per_s_wall": trainer.supervised_counter / train_wall if train_wall > 0 else None,
+            "optimizer_steps_per_s_wall": trainer.state.global_step / train_wall if train_wall > 0 else None,
+            "nonpad_tokens_per_s_steady": (
+                (trainer.token_counter / train_wall) if train_wall > 0 else None
+            ),
+        },
+        "peak_allocated_gb": torch.cuda.max_memory_allocated(gpu) / 1024**3,
+        "peak_reserved_gb": torch.cuda.max_memory_reserved(gpu) / 1024**3,
+        "trainer_metrics": {k: v for k, v in train_out.metrics.items() if isinstance(v, (int, float, str, bool))},
+        "log_history_tail": loss_entries[-20:],
+    }
+    if args.save_adapter:
+        adapter_dir = os.path.join(output_dir, "adapter")
+        trainer.model.save_pretrained(adapter_dir)
+        tokenizer.save_pretrained(adapter_dir)
+        metrics["adapter_path"] = adapter_dir
+    metrics_path = os.path.join(output_dir, "metrics.json")
+    with open(metrics_path, "w", encoding="utf-8") as f:
+        json.dump(metrics, f, indent=2, ensure_ascii=False)
+    print(json.dumps({
+        "event": "done", "metrics_path": metrics_path,
+        "throughput": metrics["throughput"],
+        "stop_reason": stop_reason,
+        "optimizer_steps": metrics["optimizer_steps"],
+        "nonpad_tokens": metrics["nonpad_tokens"],
+    }, ensure_ascii=False), flush=True)
+
+
+if __name__ == "__main__":
+    main()
