@@ -15,6 +15,7 @@ import math
 import os
 import random
 import subprocess
+import sys
 import time
 
 import unsloth  # must be imported before transformers
@@ -125,11 +126,15 @@ class BudgetCallback(TrainerCallback):
         self.max_tokens = max_tokens
         self.stop_reason = None
         self.trainer = None
+        self.step_tokens = []
+        self.step_padded_tokens = []
 
     def on_step_end(self, args, state, control, **kwargs):
         trainer = kwargs.get("trainer") or self.trainer
         if trainer is not None:
             trainer.step_end_times.append(time.time())
+            self.step_tokens.append(trainer.token_counter)
+            self.step_padded_tokens.append(trainer.padded_token_counter)
         if trainer is not None and self.max_tokens and trainer.token_counter >= self.max_tokens:
             self.stop_reason = "max_tokens"
             control.should_training_stop = True
@@ -190,19 +195,37 @@ def main():
     parser.add_argument("--packing", action="store_true")
     parser.add_argument("--max-train-examples", type=int, default=0)
     parser.add_argument("--save-adapter", action="store_true")
+    parser.add_argument("--save-steps", type=int, default=0,
+                        help="Save a resumable checkpoint every N optimizer steps (0=off)")
+    parser.add_argument("--save-total-limit", type=int, default=1)
     parser.add_argument("--log-every", type=int, default=1)
     parser.add_argument("--resume", default=None)
-    parser.add_argument("--gdn-backend", choices=["stock", "sm70_torch"], default="stock")
+    parser.add_argument(
+        "--gdn-backend", choices=["auto", "stock", "sm70_torch"], default="stock",
+        help="auto lets Unsloth's SM70 detector choose (formal backend); "
+             "stock/sm70_torch force an arm for controlled comparison",
+    )
     parser.add_argument("--sampling-strategy", choices=["random", "group_by_length"], default="random")
     parser.add_argument("--gc-skip-every", type=int, default=0)
     parser.add_argument("--pad-to-multiple", type=int, default=0)
     parser.add_argument("--gc-every-n-layers", type=int, default=1)
     parser.add_argument("--block-compile", action="store_true")
+    parser.add_argument(
+        "--gdn-variant", choices=["current", "v2", "zoo"], default="current",
+        help="Experimental candidate switch for operator A/B (not production default)",
+    )
     parser.add_argument("--profile-dir", default=None)
     parser.add_argument("--phase-timing", action="store_true")
     parser.add_argument("--profile-after-steps", type=int, default=2)
     parser.add_argument("--profile-num-steps", type=int, default=1)
     args = parser.parse_args()
+
+    # Explicit backend choice also controls the core auto-detection added for
+    # SM70. "stock" must stay stock for A/B runs even on a V100.
+    if args.gdn_backend == "stock":
+        os.environ["UNSLOTH_GDN_SM70_TORCH"] = "0"
+    elif args.gdn_backend == "sm70_torch":
+        os.environ.setdefault("UNSLOTH_GDN_SM70_TORCH", "1")
 
     random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -250,10 +273,52 @@ def main():
         loftq_config=None,
     )
     if args.gdn_backend == "sm70_torch":
-        import sm70_gdn
+        from unsloth.models import _gdn_sm70 as sm70_gdn
 
         patched = sm70_gdn.patch_gdn_backend()
         print(json.dumps({"event": "gdn_patched", "modules": patched}), flush=True)
+    if args.gdn_variant != "current":
+        if args.gdn_variant == "v2":
+            from unsloth.models._gdn_sm70 import (
+                _chunk_gated_delta_rule_single_impl_v2 as _impl_v2,
+            )
+
+            def _variant(query, key, value, g, beta, chunk_size=None,
+                         initial_state=None, output_final_state=False,
+                         use_qk_l2norm_in_kernel=False, cu_seqlens=None, **kwargs):
+                return _impl_v2(
+                    query, key, value, g, beta,
+                    chunk_size=(chunk_size or 64),
+                    initial_state=initial_state,
+                    output_final_state=output_final_state,
+                    use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                )
+        else:
+            # The training process imports Unsloth, so unsloth_zoo's normal
+            # package import is available here.
+            from unsloth_zoo.gdn_torch_chunk import (
+                torch_chunk_gated_delta_rule as _zoo,
+            )
+
+            def _variant(query, key, value, g, beta, chunk_size=None,
+                         initial_state=None, output_final_state=False,
+                         use_qk_l2norm_in_kernel=False, cu_seqlens=None, **kwargs):
+                return _zoo(
+                    query, key, value, g, beta,
+                    initial_state=initial_state,
+                    output_final_state=output_final_state,
+                    use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                    cu_seqlens=cu_seqlens,
+                )
+        variant_mods = []
+        for _name, _mod in list(sys.modules.items()):
+            if _mod is not None and hasattr(_mod, "torch_chunk_gated_delta_rule"):
+                try:
+                    setattr(_mod, "torch_chunk_gated_delta_rule", _variant)
+                    variant_mods.append(_name)
+                except Exception:
+                    pass
+        print(json.dumps({"event": "gdn_variant", "variant": args.gdn_variant, "modules": variant_mods}), flush=True)
 
     trainable = [p for p in model.parameters() if p.requires_grad]
     n_trainable = sum(p.numel() for p in trainable)
@@ -309,7 +374,9 @@ def main():
             seed=args.seed,
             output_dir=output_dir,
             report_to="none",
-            save_strategy="no",
+            save_strategy=("steps" if args.save_steps > 0 else "no"),
+            save_steps=(args.save_steps if args.save_steps > 0 else 500),
+            save_total_limit=(args.save_total_limit if args.save_steps > 0 else None),
             fp16=use_fp16,
             bf16=use_bf16,
             packing=args.packing,
@@ -459,11 +526,25 @@ def main():
         trainer.step_end_times[i + 1] - trainer.step_end_times[i]
         for i in range(len(trainer.step_end_times) - 1)
     ]
+    step_token_counts = []
+    prev_tokens = 0
+    for cumulative in budget_callback.step_tokens:
+        step_token_counts.append(max(0, cumulative - prev_tokens))
+        prev_tokens = cumulative
+    steps_done = len(trainer.step_end_times)
+    # Steady window: optimizer steps 3..N (exclude the first two, whose
+    # timing includes cache/compile warmup). step_diffs[i] is the duration
+    # of step i+2, so step_diffs[1:] aligns with step_token_counts[2:].
+    if len(step_token_counts) >= 3 and len(step_diffs) >= 2:
+        steady_tokens = sum(step_token_counts[2:])
+        steady_time = sum(step_diffs[1:])
+    else:
+        steady_tokens = None
+        steady_time = None
     steady_step_diffs = step_diffs[1:] if len(step_diffs) > 1 else step_diffs
     steady_step_time = percentile(steady_step_diffs, 0.5)
     tokens_per_optimizer_step = (
-        trainer.token_counter / trainer.state.global_step
-        if trainer.state.global_step > 0 else None
+        trainer.token_counter / steps_done if steps_done > 0 else None
     )
     metrics = {
         "config": vars(args),
@@ -491,6 +572,7 @@ def main():
         "stop_reason": stop_reason,
         "micro_steps": trainer.micro_counter,
         "optimizer_steps": trainer.state.global_step,
+        "optimizer_steps_this_run": steps_done,
         "nonpad_tokens": trainer.token_counter,
         "padded_tokens": trainer.padded_token_counter,
         "padding_ratio": (
@@ -504,6 +586,11 @@ def main():
         "train_start_unix": train_start_unix,
         "train_end_unix": train_end_unix,
         "step_end_times": trainer.step_end_times,
+        "step_nonpad_tokens": step_token_counts,
+        "step_end_times_rel_s": (
+            [t - trainer.step_end_times[0] for t in trainer.step_end_times]
+            if trainer.step_end_times else []
+        ),
         "forward_times_s": trainer.fwd_times,
         "backward_times_s": trainer.bwd_times,
         "micro_step_time_s": {
@@ -525,6 +612,14 @@ def main():
                 tokens_per_optimizer_step / steady_step_time
                 if tokens_per_optimizer_step and steady_step_time else None
             ),
+            "steady_aggregate_tokens_per_s": (
+                steady_tokens / steady_time
+                if steady_tokens is not None and steady_time and steady_time > 0
+                else None
+            ),
+            "steady_window_tokens": steady_tokens,
+            "steady_window_s": steady_time,
+            "steady_window_definition": "optimizer steps 3..N (first two excluded)",
         },
         "throughput": {
             "nonpad_tokens_per_s_wall": trainer.token_counter / train_wall if train_wall > 0 else None,
@@ -539,6 +634,7 @@ def main():
         "peak_reserved_gb": torch.cuda.max_memory_reserved(gpu) / 1024**3,
         "trainer_metrics": {k: v for k, v in train_out.metrics.items() if isinstance(v, (int, float, str, bool))},
         "log_history_tail": loss_entries[-20:],
+        "train_log_history": log_history,
     }
     if args.save_adapter:
         adapter_dir = os.path.join(output_dir, "adapter")

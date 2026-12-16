@@ -1678,6 +1678,11 @@ class FastLanguageModel(FastLlamaModel):
         model = FastLlamaModel.get_peft_model(model, *args, **kwargs)
         if getattr(model, "_unsloth_llama_train_padding", False):
             _set_saved_tokenizer_padding(model, "right")
+        try:
+            from ._gdn_sm70 import maybe_enable_sm70_gdn
+            maybe_enable_sm70_gdn(model)
+        except Exception as exc:
+            logger.warning(f"Unsloth: SM70 GDN backend check skipped: {exc}")
         return model
 
     @staticmethod
@@ -1694,7 +1699,13 @@ class FastLanguageModel(FastLlamaModel):
             if use_gradient_checkpointing is None:
                 use_gradient_checkpointing = getattr(model, "_unsloth_gradient_checkpointing", True)
             return FastDiffusionModel.for_training(model, use_gradient_checkpointing)
-        return FastLlamaModel.for_training(model, use_gradient_checkpointing)
+        out = FastLlamaModel.for_training(model, use_gradient_checkpointing)
+        try:
+            from ._gdn_sm70 import maybe_enable_sm70_gdn
+            maybe_enable_sm70_gdn(out)
+        except Exception as exc:
+            logger.warning(f"Unsloth: SM70 GDN backend check skipped: {exc}")
+        return out
 
     @staticmethod
     def get_mtp_head(model, *args, **kwargs):
