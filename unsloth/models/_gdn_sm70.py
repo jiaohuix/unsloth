@@ -21,8 +21,36 @@ import torch
 import torch.nn.functional as F
 
 
-def _l2norm(x, eps=1e-6):
-    return x * torch.rsqrt((x.float() * x.float()).sum(-1, keepdim=True) + eps).to(x.dtype)
+def _l2norm(x, eps=1e-6, scale=1.0):
+    if (
+        x.is_cuda
+        and x.dtype == torch.float16
+        and os.environ.get("UNSLOTH_SM70_FUSED_L2NORM", "1") != "0"
+    ):
+        return _fused_ops().fused_l2norm(x, eps, scale)
+    y = x * torch.rsqrt((x.float() * x.float()).sum(-1, keepdim=True) + eps).to(x.dtype)
+    return y if scale == 1.0 else y * scale
+
+
+_FUSED_OPS = None
+
+
+def _fused_ops():
+    """Import the fused Triton ops in both package and path-loaded test contexts."""
+    global _FUSED_OPS
+    if _FUSED_OPS is not None:
+        return _FUSED_OPS
+    try:
+        from . import _fused_ops_sm70 as mod
+    except ImportError:
+        import importlib.util
+
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_fused_ops_sm70.py")
+        spec = importlib.util.spec_from_file_location("_unsloth_fused_ops_sm70", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    _FUSED_OPS = mod
+    return mod
 
 
 _MASK_CACHE = {}
@@ -38,6 +66,69 @@ def _upper_mask(C, device):
     return hit
 
 
+def _pairwise_d(cum_decay, dtype, device, C):
+    if os.environ.get("UNSLOTH_SM70_FUSED_PAIRWISE", "1") != "0":
+        return _fused_ops().fused_pairwise_decay(cum_decay, dtype)
+    upper = _upper_mask(C, device)
+    pairwise = (
+        (cum_decay.unsqueeze(-1) - cum_decay.unsqueeze(-2))
+        .masked_fill(upper, float("-inf"))
+        .exp()
+    )
+    return pairwise.to(dtype)
+
+
+def _solve_unit_lower(L, rhs):
+    if os.environ.get("UNSLOTH_SM70_FUSED_SOLVE", "1") != "0":
+        return _fused_ops().fused_inv_tri_solve(L, rhs)
+    return torch.linalg.solve_triangular(
+        L, rhs, upper=False, unitriangular=True
+    )
+
+
+_GDN_INNER_ACTIVE = False
+
+
+def _inner_ckpt_requested():
+    raw = os.environ.get("UNSLOTH_GDN_INNER_CKPT", "0").strip().lower()
+    if raw in ("0", "off", "false", "no"):
+        return False
+    if raw in ("1", "on", "true", "yes"):
+        return True
+    return _GDN_INNER_ACTIVE
+
+
+def _wrap_inner_ckpt_layers(model):
+    """Set the inner-checkpoint flag only for layers whose outer GC is off."""
+    raw = os.environ.get("UNSLOTH_GDN_INNER_CKPT", "0").strip().lower()
+    if model is None or raw in ("0", "off", "false", "no"):
+        return 0
+    import types
+
+    wrapped = 0
+    for mod in model.modules():
+        if (
+            type(mod).__name__.endswith("DecoderLayer")
+            and hasattr(mod, "linear_attn")
+            and not getattr(mod, "_unsloth_gdn_inner_ckpt_wrapped", False)
+        ):
+            original = mod.forward
+
+            def _forward(self, *args, _orig=original, **kwargs):
+                global _GDN_INNER_ACTIVE
+                old = _GDN_INNER_ACTIVE
+                _GDN_INNER_ACTIVE = not bool(getattr(self, "gradient_checkpointing", False))
+                try:
+                    return _orig(*args, **kwargs)
+                finally:
+                    _GDN_INNER_ACTIVE = old
+
+            mod.forward = types.MethodType(_forward, mod)
+            mod._unsloth_gdn_inner_ckpt_wrapped = True
+            wrapped += 1
+    return wrapped
+
+
 def _chunk_gated_delta_rule_single(
     query,
     key,
@@ -49,6 +140,25 @@ def _chunk_gated_delta_rule_single(
     output_final_state=False,
     use_qk_l2norm_in_kernel=False,
 ):
+    if (
+        _inner_ckpt_requested()
+        and torch.is_grad_enabled()
+        and initial_state is None
+        and any(t.requires_grad for t in (query, key, value, g, beta))
+    ):
+        import torch.utils.checkpoint as _torch_checkpoint
+
+        return _torch_checkpoint.checkpoint(
+            lambda q, k, v, gg, b: _chunk_gated_delta_rule_single_impl(
+                q, k, v, gg, b,
+                chunk_size=chunk_size,
+                initial_state=None,
+                output_final_state=output_final_state,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            ),
+            query, key, value, g, beta,
+            use_reentrant=False,
+        )
     return _chunk_gated_delta_rule_single_impl(
         query, key, value, g, beta,
         chunk_size=chunk_size,
@@ -78,9 +188,10 @@ def _chunk_gated_delta_rule_single_impl(
     b = beta.transpose(1, 2).contiguous()
     g_t = g.transpose(1, 2).contiguous()
     if use_qk_l2norm_in_kernel:
-        q = _l2norm(q)
+        q = _l2norm(q, scale=Dk ** -0.5)
         k = _l2norm(k)
-    q = q * (Dk ** -0.5)
+    else:
+        q = q * (Dk ** -0.5)
     pad = (chunk_size - T % chunk_size) % chunk_size
     if pad:
         q = F.pad(q, (0, 0, 0, pad))
@@ -101,13 +212,7 @@ def _chunk_gated_delta_rule_single_impl(
     k_beta = (k * beta_.unsqueeze(-1)).to(dtype)
     v_beta = (v * beta_.unsqueeze(-1)).to(dtype)
     cum_decay = g_t.cumsum(dim=3)  # FP32
-    upper = _upper_mask(C, q.device)
-    pairwise = (
-        (cum_decay.unsqueeze(-1) - cum_decay.unsqueeze(-2))
-        .masked_fill(upper, float("-inf"))
-        .exp()
-    )
-    pairwise_d = pairwise.to(dtype)
+    pairwise_d = _pairwise_d(cum_decay, dtype, q.device, C)
     ut = (k_beta @ k.transpose(-1, -2)) * pairwise_d
     intra = (q @ k.transpose(-1, -2)) * pairwise_d
     g_exp = cum_decay.exp()
@@ -117,15 +222,14 @@ def _chunk_gated_delta_rule_single_impl(
     L = ut.float()
     B_, H_, NC_, C_, _ = L.shape
     rhs = torch.cat([v_beta, decayed_k_beta], dim=-1)
-    sol = torch.linalg.solve_triangular(
+    sol = _solve_unit_lower(
         L.reshape(B_ * H_ * NC_, C_, C_),
         rhs.float().reshape(B_ * H_ * NC_, C_, -1),
-        upper=False,
-        unitriangular=True,
     )
     sol = sol.reshape(B_, H_, NC_, C_, Dv + Dk)
-    new_values = sol[..., :Dv].to(dtype)
-    k_cumdecay = sol[..., Dv:].to(dtype)
+    new_values, k_cumdecay = torch.split(sol, [Dv, Dk], dim=-1)
+    new_values = new_values.to(dtype)
+    k_cumdecay = k_cumdecay.to(dtype)
 
     q = q * g_exp_d.unsqueeze(-1)
     k = k * (cum_decay[..., -1:] - cum_decay).exp().to(dtype).unsqueeze(-1)
@@ -134,12 +238,21 @@ def _chunk_gated_delta_rule_single_impl(
         state = torch.zeros(B, Hv, Dk, Dv, device=q.device, dtype=dtype)
     else:
         state = initial_state.to(dtype)
+    q_u = q.unbind(dim=2)
+    k_u = k.unbind(dim=2)
+    k_cum_u = k_cumdecay.unbind(dim=2)
+    intra_u = intra.unbind(dim=2)
+    new_u = new_values.unbind(dim=2)
+    decay_u = chunk_decay.unbind(dim=2)
     outs = []
     for i in range(NC):
-        v_new = new_values[:, :, i] - k_cumdecay[:, :, i] @ state
-        outs.append(q[:, :, i] @ state + intra[:, :, i] @ v_new)
-        state = state * chunk_decay[:, :, i, None, None] + k[:, :, i].transpose(-1, -2) @ v_new
-    out = torch.stack(outs, dim=2).reshape(B, Hv, TP, Dv)[:, :, :T]
+        v_new = new_u[i] - k_cum_u[i] @ state
+        outs.append(q_u[i] @ state + intra_u[i] @ v_new)
+        state = state * decay_u[i][:, :, None, None] + k_u[i].transpose(-1, -2) @ v_new
+    rem = T - (NC - 1) * C
+    if rem < C:
+        outs[-1] = outs[-1][:, :, :rem]
+    out = torch.cat(outs, dim=2)
     out = out.transpose(1, 2).contiguous().to(dtype)
     return out, (state if output_final_state else None)
 
@@ -172,9 +285,10 @@ def _chunk_gated_delta_rule_single_impl_v2(
     b = beta.transpose(1, 2).contiguous()
     g_t = g.transpose(1, 2).contiguous()
     if use_qk_l2norm_in_kernel:
-        q = _l2norm(q)
+        q = _l2norm(q, scale=Dk ** -0.5)
         k = _l2norm(k)
-    q = q * (Dk ** -0.5)
+    else:
+        q = q * (Dk ** -0.5)
     pad = (chunk_size - T % chunk_size) % chunk_size
     if pad:
         q = F.pad(q, (0, 0, 0, pad))
@@ -195,13 +309,7 @@ def _chunk_gated_delta_rule_single_impl_v2(
     k_beta = k * beta_.unsqueeze(-1)
     v_beta = v * beta_.unsqueeze(-1)
     cum_decay = g_t.cumsum(dim=3)  # FP32
-    upper = _upper_mask(C, q.device)
-    pairwise = (
-        (cum_decay.unsqueeze(-1) - cum_decay.unsqueeze(-2))
-        .masked_fill(upper, float("-inf"))
-        .exp()
-    )
-    pairwise_d = pairwise.to(dtype)
+    pairwise_d = _pairwise_d(cum_decay, dtype, q.device, C)
     # One GEMM for both [k_beta; q] @ k^T products. Broadcast the chunk mask
     # over the two stacked C-row halves instead of duplicating it in memory.
     k_beta_q = torch.cat([k_beta, q], dim=3)
@@ -329,12 +437,16 @@ def maybe_enable_sm70_gdn(model=None):
         model_type = _model_type(model)
         if model_type is not None and model_type not in _QWEN35_MODEL_TYPES:
             return False
+    if model is not None:
+        _wrap_inner_ckpt_layers(model)
     if _SM70_ENABLED:
         return True
     patched = patch_gdn_backend()
     if not patched:
         return False
     _SM70_ENABLED = True
+    if os.environ.get("UNSLOTH_SM70_FUSED_NORM", "1") != "0":
+        _fused_ops().patch_fused_gdn_ops()
     # The validated path is dense/padded. An unset choice would otherwise be
     # resolved to padding-free on unmeasured SM70 and hit the varlen experiment.
     if not os.environ.get("UNSLOTH_PADDING_CHOICE", "").strip():
@@ -431,9 +543,10 @@ def _chunk_gdn_packed(query, key, value, g, beta, cu_seqlens, chunk_size=64,
     b = torch.cat(b_chunks, dim=0).to(dtype)
     gt = torch.cat(g_chunks, dim=0).float()
     if use_qk_l2norm_in_kernel:
-        q = _l2norm(q)
+        q = _l2norm(q, scale=Dk ** -0.5)
         k = _l2norm(k)
-    q = q * (Dk ** -0.5)
+    else:
+        q = q * (Dk ** -0.5)
     k_beta = (k * b.unsqueeze(-1)).to(dtype)
     v_beta = (v * b.unsqueeze(-1)).to(dtype)
     cum_decay = gt.cumsum(dim=2)

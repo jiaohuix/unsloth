@@ -18,6 +18,10 @@ import subprocess
 import sys
 import time
 
+if "--expandable-segments" in sys.argv:
+    # Must be set before torch initializes its caching allocator.
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import unsloth  # must be imported before transformers
 import torch
 from datasets import Dataset
@@ -209,6 +213,7 @@ def main():
     parser.add_argument("--gc-skip-every", type=int, default=0)
     parser.add_argument("--pad-to-multiple", type=int, default=0)
     parser.add_argument("--gc-every-n-layers", type=int, default=1)
+    parser.add_argument("--expandable-segments", action="store_true")
     parser.add_argument("--block-compile", action="store_true")
     parser.add_argument(
         "--gdn-variant", choices=["current", "v2", "zoo"], default="current",
@@ -218,6 +223,7 @@ def main():
     parser.add_argument("--phase-timing", action="store_true")
     parser.add_argument("--profile-after-steps", type=int, default=2)
     parser.add_argument("--profile-num-steps", type=int, default=1)
+    parser.add_argument("--profile-with-stack", action="store_true")
     args = parser.parse_args()
 
     # Explicit backend choice also controls the core auto-detection added for
@@ -421,6 +427,30 @@ def main():
                 seen += 1
         print(json.dumps({"event": "gc_skip_layers", "seen": seen, "skipped": skipped}), flush=True)
 
+    class GcSkipAfterEnableCallback(TrainerCallback):
+        """Apply selective GC skipping after Trainer.train() enables GC.
+
+        Pre-train attribute edits are overwritten by Trainer's
+        gradient_checkpointing_enable() at the start of train().
+        """
+
+        def __init__(self, trainer, every):
+            self.trainer = trainer
+            self.every = every
+
+        def on_train_begin(self, args, state, control, **kwargs):
+            if self.every <= 0:
+                return
+            skipped = 0
+            seen = 0
+            for mod in self.trainer.model.modules():
+                if type(mod).__name__.endswith("DecoderLayer") and hasattr(mod, "gradient_checkpointing"):
+                    mod.gradient_checkpointing = (seen % self.every != 0)
+                    if not mod.gradient_checkpointing:
+                        skipped += 1
+                    seen += 1
+            print(json.dumps({"event": "gc_skip_after_enable", "seen": seen, "skipped": skipped}), flush=True)
+
     if args.profile_dir:
         # Module-level record_function labels so the profiler can attribute GPU time to
         # GDN / full attention / MLP / LM head / loss. Nested child modules are skipped.
@@ -458,12 +488,15 @@ def main():
     budget_callback = BudgetCallback(args.max_tokens)
     budget_callback.trainer = trainer
     trainer.add_callback(budget_callback)
+    if args.gc_skip_every > 0:
+        trainer.add_callback(GcSkipAfterEnableCallback(trainer, args.gc_skip_every))
 
     class SteadyProfilerCallback(TrainerCallback):
-        def __init__(self, out_dir, start_step, num_steps):
+        def __init__(self, out_dir, start_step, num_steps, with_stack=False):
             self.out_dir = out_dir
             self.start_step = start_step
             self.num_steps = num_steps
+            self.with_stack = with_stack
             self.prof = None
             self.table = None
 
@@ -475,6 +508,7 @@ def main():
                     activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
                     record_shapes=False,
                     profile_memory=False,
+                    with_stack=self.with_stack,
                 )
                 torch.cuda.synchronize()
                 self.prof.__enter__()
@@ -496,7 +530,8 @@ def main():
     if args.profile_dir:
         trainer.add_callback(
             SteadyProfilerCallback(
-                args.profile_dir, args.profile_after_steps, args.profile_num_steps
+                args.profile_dir, args.profile_after_steps, args.profile_num_steps,
+                with_stack=args.profile_with_stack,
             )
         )
     train_start_unix = time.time()
