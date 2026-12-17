@@ -172,6 +172,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="/models/Qwen3.5-0.8B")
     parser.add_argument("--task", default="gsm8k")
+    parser.add_argument("--load-in-4bit", action="store_true",
+                        help="QLoRA: frozen NF4 4-bit base, 16-bit LoRA adapters")
+    parser.add_argument("--load-in-8bit", action="store_true",
+                        help="8-bit frozen base path (bitsandbytes fallback on SM70)")
     parser.add_argument("--train-file", default=None)
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--dtype", choices=["fp16", "bf16", "auto"], default="auto")
@@ -225,6 +229,8 @@ def main():
     parser.add_argument("--profile-num-steps", type=int, default=1)
     parser.add_argument("--profile-with-stack", action="store_true")
     args = parser.parse_args()
+    if args.load_in_4bit and args.load_in_8bit:
+        parser.error("--load-in-4bit and --load-in-8bit are mutually exclusive")
 
     # Explicit backend choice also controls the core auto-detection added for
     # SM70. "stock" must stay stock for A/B runs even on a V100.
@@ -253,7 +259,8 @@ def main():
         args.model,
         max_seq_length=args.max_seq_len,
         dtype=dtype_arg,
-        load_in_4bit=False,
+        load_in_4bit=args.load_in_4bit,
+        load_in_8bit=args.load_in_8bit,
         full_finetuning=False,
         text_only=True,
     )

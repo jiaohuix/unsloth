@@ -60,6 +60,8 @@ def _projection_fused_forward(proj, x, args, kwargs):
     W, W_quant, A, B, S = get_lora_parameters(proj)
     if W_quant is not None or A is None or B is None:
         return None
+    if W is None or W.dtype not in (torch.float16, torch.bfloat16):
+        return None
     if getattr(proj.base_layer, "weight_fake_quantizer", None) is not None:
         return None
     if getattr(lora_A[adapter], "weight_fake_quantizer", None) is not None:

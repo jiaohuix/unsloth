@@ -707,6 +707,15 @@ def _mlp_fused_lora_forward(self, x):
         hasattr(p, "lora_A") and hasattr(p, "lora_B") and hasattr(p, "base_layer")
         for p in projs
     ):
+        # Unsloth's fused MLP kernel handles dense 16-bit (and bnb 4-bit)
+        # frozen bases; bitsandbytes int8 exposes a raw int8 weight without a
+        # quant_state and must use the PEFT/base forward instead.
+        if any(
+            getattr(getattr(p.base_layer, "weight", None), "dtype", None)
+            == torch.int8
+            for p in projs
+        ):
+            return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
         from unsloth.kernels.fast_lora import apply_lora_mlp_swiglu
         return apply_lora_mlp_swiglu(self, x)
     return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
@@ -732,6 +741,54 @@ class _InvTriangularSolve(torch.autograd.Function):
         dL = -torch.bmm(dRHS, X.transpose(1, 2))
         dL.tril_(diagonal=-1)
         return dL, dRHS
+
+
+class _InvTriangularSolvePair(torch.autograd.Function):
+    """Two RHS solves sharing one inverse, without concatenating the RHS."""
+
+    @staticmethod
+    def forward(ctx, L, R1, R2):
+        N, C, _ = L.shape
+        eye = torch.eye(C, dtype=torch.float32, device=L.device).expand(N, C, C)
+        Linv = torch.linalg.solve_triangular(
+            L, eye, upper=False, unitriangular=True
+        )
+        X1 = torch.bmm(Linv, R1)
+        X2 = torch.bmm(Linv, R2)
+        ctx.save_for_backward(Linv, X1, X2)
+        return X1, X2
+
+    @staticmethod
+    def backward(ctx, dX1, dX2):
+        Linv, X1, X2 = ctx.saved_tensors
+        dR1 = torch.bmm(Linv.transpose(1, 2), dX1)
+        dR2 = torch.bmm(Linv.transpose(1, 2), dX2)
+        dL = -(
+            torch.bmm(dR1, X1.transpose(1, 2))
+            + torch.bmm(dR2, X2.transpose(1, 2))
+        )
+        dL.tril_(diagonal=-1)
+        return dL, dR1, dR2
+
+
+def fused_inv_tri_solve_pair(L, R1, R2):
+    """Two unit-lower solves sharing inverse computation and backward."""
+    if (
+        L.is_cuda and R1.is_cuda and R2.is_cuda
+        and L.dtype == torch.float32
+        and R1.dtype == torch.float32 and R2.dtype == torch.float32
+        and L.ndim == 3 and R1.ndim == 3 and R2.ndim == 3
+        and L.shape[-1] <= 128
+        and L.shape[0] == R1.shape[0] == R2.shape[0]
+        and L.shape[1] == R1.shape[1] == R2.shape[1]
+        and R1.shape[-1] == R2.shape[-1]
+        and L.is_contiguous() and R1.is_contiguous() and R2.is_contiguous()
+    ):
+        return _InvTriangularSolvePair.apply(L, R1, R2)
+    return (
+        torch.linalg.solve_triangular(L, R1, upper=False, unitriangular=True),
+        torch.linalg.solve_triangular(L, R2, upper=False, unitriangular=True),
+    )
 
 
 def fused_inv_tri_solve(L, RHS):

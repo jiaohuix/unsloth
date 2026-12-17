@@ -1683,6 +1683,11 @@ class FastLanguageModel(FastLlamaModel):
             maybe_enable_sm70_gdn(model)
         except Exception as exc:
             logger.warning(f"Unsloth: SM70 GDN backend check skipped: {exc}")
+        try:
+            from ._sm70_int8_base import maybe_enable_sm70_fast_int8
+            maybe_enable_sm70_fast_int8(model)
+        except Exception as exc:
+            logger.warning(f"Unsloth: SM70 int8 base fast path skipped: {exc}")
         return model
 
     @staticmethod
@@ -1705,6 +1710,11 @@ class FastLanguageModel(FastLlamaModel):
             maybe_enable_sm70_gdn(out)
         except Exception as exc:
             logger.warning(f"Unsloth: SM70 GDN backend check skipped: {exc}")
+        try:
+            from ._sm70_int8_base import maybe_enable_sm70_fast_int8
+            maybe_enable_sm70_fast_int8(out)
+        except Exception as exc:
+            logger.warning(f"Unsloth: SM70 int8 base fast path skipped: {exc}")
         return out
 
     @staticmethod

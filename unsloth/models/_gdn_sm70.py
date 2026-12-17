@@ -398,13 +398,28 @@ def _chunk_gated_delta_rule_single_impl(
     # One triangular solve for both [v_beta, decayed_k_beta] right-hand sides.
     L = ut.float()
     B_, H_, NC_, C_, _ = L.shape
-    rhs = torch.cat([v_beta, decayed_k_beta], dim=-1)
-    sol = _solve_unit_lower(
-        L.reshape(B_ * H_ * NC_, C_, C_),
-        rhs.float().reshape(B_ * H_ * NC_, C_, -1),
+    solve_pair = (
+        os.environ.get("UNSLOTH_SM70_FUSED_SOLVE", "1") != "0"
+        and os.environ.get("UNSLOTH_SM70_FUSED_SOLVE_PAIR", "1") != "0"
+        and hasattr(_fused_ops(), "fused_inv_tri_solve_pair")
     )
-    sol = sol.reshape(B_, H_, NC_, C_, Dv + Dk)
-    new_values, k_cumdecay = torch.split(sol, [Dv, Dk], dim=-1)
+    if solve_pair:
+        M_ = B_ * H_ * NC_
+        new_values, k_cumdecay = _fused_ops().fused_inv_tri_solve_pair(
+            L.reshape(M_, C_, C_),
+            v_beta.float().reshape(M_, C_, Dv),
+            decayed_k_beta.float().reshape(M_, C_, Dk),
+        )
+        new_values = new_values.reshape(B_, H_, NC_, C_, Dv)
+        k_cumdecay = k_cumdecay.reshape(B_, H_, NC_, C_, Dk)
+    else:
+        rhs = torch.cat([v_beta, decayed_k_beta], dim=-1)
+        sol = _solve_unit_lower(
+            L.reshape(B_ * H_ * NC_, C_, C_),
+            rhs.float().reshape(B_ * H_ * NC_, C_, -1),
+        )
+        sol = sol.reshape(B_, H_, NC_, C_, Dv + Dk)
+        new_values, k_cumdecay = torch.split(sol, [Dv, Dk], dim=-1)
     new_values = new_values.to(dtype)
     k_cumdecay = k_cumdecay.to(dtype)
 
@@ -626,7 +641,13 @@ def maybe_enable_sm70_gdn(model=None):
         return False
     if model is not None:
         model_type = _model_type(model)
-        if model_type is not None and model_type not in _QWEN35_MODEL_TYPES:
+        # Auto mode stays conservative; an explicit UNSLOTH_GDN_SM70_TORCH=1
+        # opts in future GDN models that expose the same chunked op contract.
+        if (
+            flag is None
+            and model_type is not None
+            and model_type not in _QWEN35_MODEL_TYPES
+        ):
             return False
     if model is not None:
         _wrap_inner_ckpt_layers(model)
@@ -860,6 +881,10 @@ def chunk_gated_delta_rule_fp16(
 
 
 _COMPILED_SINGLE = [None]
+
+# Let Unsloth's hybrid-packing probe recognize this as a boundary-aware
+# accelerated GDN kernel (it implements the cu_seqlens contract directly).
+chunk_gated_delta_rule_fp16._unsloth_varlen_accel = True
 
 
 def _compiled_single():

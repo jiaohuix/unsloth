@@ -1250,6 +1250,14 @@ def _kwargs_kernels_available(modules, recurrent_ids = ()) -> Optional[str]:
         if id(module) in recurrent_ids and len(kernels) < 2:
             return f"{type(module).__name__}: no module-level recurrent kernel"
         for name, fn in kernels.items():
+            # SM70's custom packed GDN kernel is not a kernel-hub wrapper but
+            # implements the cu_seqlens contract directly.
+            if getattr(fn, "_unsloth_varlen_accel", False):
+                try:
+                    if _KWARGS_KERNELS[name] in inspect.signature(fn).parameters:
+                        continue
+                except (TypeError, ValueError):
+                    pass
             closure = _hub_closure(fn)
             # The hub wrapper drops kwargs its bound implementation does not name, silently.
             impl = closure.get("implementation")
