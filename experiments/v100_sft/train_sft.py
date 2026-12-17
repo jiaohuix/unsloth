@@ -178,6 +178,8 @@ def main():
                         help="8-bit frozen base path (bitsandbytes fallback on SM70)")
     parser.add_argument("--rotated-int8-base", action="store_true",
                         help="W8A16 frozen base: rotated int8 weights + FP16 LoRA")
+    parser.add_argument("--nvfp4-base", action="store_true",
+                        help="W4A16 NVFP4 frozen base (Unsloth load_in_4bit='nvfp4')")
     parser.add_argument("--train-file", default=None)
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--dtype", choices=["fp16", "bf16", "auto"], default="auto")
@@ -231,7 +233,7 @@ def main():
     parser.add_argument("--profile-num-steps", type=int, default=1)
     parser.add_argument("--profile-with-stack", action="store_true")
     args = parser.parse_args()
-    if sum(bool(x) for x in (args.load_in_4bit, args.load_in_8bit, args.rotated_int8_base)) > 1:
+    if sum(bool(x) for x in (args.load_in_4bit, args.load_in_8bit, args.rotated_int8_base, args.nvfp4_base)) > 1:
         parser.error("only one base-loading mode may be selected")
 
     # Explicit backend choice also controls the core auto-detection added for
@@ -261,7 +263,7 @@ def main():
         args.model,
         max_seq_length=args.max_seq_len,
         dtype=dtype_arg,
-        load_in_4bit=args.load_in_4bit,
+        load_in_4bit=("nvfp4" if args.nvfp4_base else args.load_in_4bit),
         load_in_8bit=args.load_in_8bit,
         full_finetuning=False,
         text_only=True,
