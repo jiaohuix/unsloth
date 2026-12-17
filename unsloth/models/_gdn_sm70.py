@@ -33,6 +33,8 @@ def _l2norm(x, eps=1e-6, scale=1.0):
 
 
 _FUSED_OPS = None
+_GATES = None
+_INPREP = None
 
 
 def _fused_ops():
@@ -50,6 +52,44 @@ def _fused_ops():
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
     _FUSED_OPS = mod
+    return mod
+
+
+def _gates_module():
+    global _GATES
+    if _GATES is not None:
+        return _GATES
+    try:
+        from . import _gdn_sm70_gates as mod
+    except ImportError:
+        import importlib.util
+
+        path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "_gdn_sm70_gates.py"
+        )
+        spec = importlib.util.spec_from_file_location("_unsloth_gdn_sm70_gates", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    _GATES = mod
+    return mod
+
+
+def _inprep_module():
+    global _INPREP
+    if _INPREP is not None:
+        return _INPREP
+    try:
+        from . import _gdn_sm70_inprep as mod
+    except ImportError:
+        import importlib.util
+
+        path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "_gdn_sm70_inprep.py"
+        )
+        spec = importlib.util.spec_from_file_location("_unsloth_gdn_sm70_inprep", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    _INPREP = mod
     return mod
 
 
@@ -168,6 +208,109 @@ def _chunk_gated_delta_rule_single(
     )
 
 
+def _scan_fusion_enabled():
+    return os.environ.get("UNSLOTH_SM70_FUSED_SCAN", "1") != "0"
+
+
+def _gates_enabled():
+    return os.environ.get("UNSLOTH_SM70_FUSED_GATES", "1") != "0"
+
+
+def _inprep_enabled():
+    return os.environ.get("UNSLOTH_SM70_FUSED_INPREP", "1") != "0"
+
+
+class _ChunkScanFunction(torch.autograd.Function):
+    """Fused chunk recurrence + batched state/intra output, manual backward.
+
+    Keeps all chunk GEMMs on cuBLAS HMMA in the same FP16/FP32 boundary as
+    the reference path, but removes the Python autograd graph around every
+    chunk.  Inputs are post-prep chunks:
+      q_s [B,H,N,C,K], intra [B,H,N,C,C], u [B,H,N,C,V],
+      w [B,H,N,C,K], kd [B,H,N,C,K], d [B,H,N].
+    No initial/final state path; callers fall back to the reference loop.
+    """
+
+    @staticmethod
+    def forward(ctx, q_s, intra, u, w, kd, d):
+        B, H, N, C, K = q_s.shape
+        V = u.shape[-1]
+        dtype = q_s.dtype
+        BH = B * H
+        state = torch.zeros(BH, K, V, device=q_s.device, dtype=dtype)
+        u_f = u.reshape(BH, N, C, V)
+        w_f = w.reshape(BH, N, C, K)
+        kd_f = kd.reshape(BH, N, C, K)
+        d_f = d.reshape(BH, N)
+        states, vn_list = [], []
+        for i in range(N):
+            states.append(state)
+            vi = torch.baddbmm(
+                u_f[:, i], w_f[:, i], state, beta=1.0, alpha=-1.0
+            )
+            vn_list.append(vi)
+            state = torch.addcmul(
+                kd_f[:, i].transpose(-1, -2) @ vi,
+                state,
+                d_f[:, i][:, None, None],
+            )
+        states = torch.stack(states, dim=1)
+        vn = torch.stack(vn_list, dim=1)
+        flat = lambda x: x.reshape(BH * N, *x.shape[-2:])
+        out = torch.baddbmm(
+            torch.bmm(flat(q_s), flat(states)), flat(intra), flat(vn)
+        ).reshape(B, H, N, C, V)
+        ctx.save_for_backward(q_s, intra, u, w, kd, d, states, vn)
+        return out
+
+    @staticmethod
+    def backward(ctx, do):
+        q_s, intra, u, w, kd, d, states, vn = ctx.saved_tensors
+        B, H, N, C, K = q_s.shape
+        V = u.shape[-1]
+        BH = B * H
+        M = BH * N
+        do_f = do.reshape(M, C, V)
+        q_s_f = q_s.reshape(M, C, K)
+        intra_f = intra.reshape(M, C, C)
+        states_f = states.reshape(M, K, V)
+        vn_f = vn.reshape(M, C, V)
+
+        dq_s = torch.bmm(do_f, states_f.transpose(1, 2)).reshape_as(q_s)
+        d_intra = torch.bmm(do_f, vn_f.transpose(1, 2)).reshape_as(intra)
+        dvn_o = torch.bmm(intra_f.transpose(1, 2), do_f).reshape(BH, N, C, V)
+        dstate_o = torch.bmm(q_s_f.transpose(1, 2), do_f).reshape(BH, N, K, V)
+
+        dvn_list, dw_list, dkd_list, dd_list = [], [], [], []
+        G = torch.zeros(BH, K, V, device=u.device, dtype=u.dtype)
+        kd_f = kd.reshape(BH, N, C, K)
+        w_f = w.reshape(BH, N, C, K)
+        d_f = d.reshape(BH, N)
+        for i in range(N - 1, -1, -1):
+            dvn = torch.baddbmm(
+                dvn_o[:, i], kd_f[:, i], G, beta=1.0, alpha=1.0
+            )
+            gs = torch.baddbmm(
+                torch.addcmul(
+                    dstate_o[:, i], G, d_f[:, i][:, None, None]
+                ),
+                w_f[:, i].transpose(-1, -2),
+                dvn,
+                beta=1.0,
+                alpha=-1.0,
+            )
+            dvn_list.append(dvn)
+            dw_list.append(dvn @ states[:, i].transpose(-1, -2))
+            dkd_list.append(vn[:, i] @ G.transpose(-1, -2))
+            dd_list.append((G * states[:, i]).sum(dim=(-2, -1)))
+            G = gs
+        du = torch.stack(dvn_list[::-1], dim=1).reshape(B, H, N, C, V)
+        dw = (-torch.stack(dw_list[::-1], dim=1)).reshape(B, H, N, C, K)
+        dkd = torch.stack(dkd_list[::-1], dim=1).reshape(B, H, N, C, K)
+        dd = torch.stack(dd_list[::-1], dim=1).reshape(B, H, N)
+        return dq_s, d_intra, du, dw, dkd, dd
+
+
 def _chunk_gated_delta_rule_single_impl(
     query,
     key,
@@ -182,42 +325,76 @@ def _chunk_gated_delta_rule_single_impl(
     dtype = query.dtype
     B, T, Hk, Dk = key.shape
     Hv, Dv = value.shape[-2:]
-    q = query.transpose(1, 2).contiguous()
-    k = key.transpose(1, 2).contiguous()
-    v = value.transpose(1, 2).contiguous()
-    b = beta.transpose(1, 2).contiguous()
-    g_t = g.transpose(1, 2).contiguous()
-    if use_qk_l2norm_in_kernel:
-        q = _l2norm(q, scale=Dk ** -0.5)
-        k = _l2norm(k)
+    inprep_ok = (
+        _inprep_enabled()
+        and chunk_size == 64
+        and Hk == Hv
+        and Dk == Dv
+        and Dk <= 128
+        and _inprep_module().eligible(
+            query, key, value, beta, g, use_qk_l2norm_in_kernel
+        )
+    )
+    if inprep_ok:
+        C = chunk_size
+        pad = (C - T % C) % C
+        TP = T + pad
+        NC = TP // C
+        q, k, v, b, g_t = _inprep_module().prepare(
+            query, key, value, beta, g, use_qk_l2norm_in_kernel
+        )
     else:
-        q = q * (Dk ** -0.5)
-    pad = (chunk_size - T % chunk_size) % chunk_size
-    if pad:
-        q = F.pad(q, (0, 0, 0, pad))
-        k = F.pad(k, (0, 0, 0, pad))
-        v = F.pad(v, (0, 0, 0, pad))
-        b = F.pad(b, (0, pad))
-        g_t = F.pad(g_t, (0, pad))
-    TP = T + pad
-    NC = TP // chunk_size
-    C = chunk_size
-    q = q.reshape(B, Hv, NC, C, Dk)
-    k = k.reshape(B, Hv, NC, C, Dk)
-    v = v.reshape(B, Hv, NC, C, Dv)
-    b = b.reshape(B, Hv, NC, C).to(dtype)
-    g_t = g_t.reshape(B, Hv, NC, C).float()
+        q = query.transpose(1, 2).contiguous()
+        k = key.transpose(1, 2).contiguous()
+        v = value.transpose(1, 2).contiguous()
+        b = beta.transpose(1, 2).contiguous()
+        g_t = g.transpose(1, 2).contiguous()
+        if use_qk_l2norm_in_kernel:
+            q = _l2norm(q, scale=Dk ** -0.5)
+            k = _l2norm(k)
+        else:
+            q = q * (Dk ** -0.5)
+        pad = (chunk_size - T % chunk_size) % chunk_size
+        if pad:
+            q = F.pad(q, (0, 0, 0, pad))
+            k = F.pad(k, (0, 0, 0, pad))
+            v = F.pad(v, (0, 0, 0, pad))
+            b = F.pad(b, (0, pad))
+            g_t = F.pad(g_t, (0, pad))
+        TP = T + pad
+        NC = TP // chunk_size
+        C = chunk_size
+        q = q.reshape(B, Hv, NC, C, Dk)
+        k = k.reshape(B, Hv, NC, C, Dk)
+        v = v.reshape(B, Hv, NC, C, Dv)
+        b = b.reshape(B, Hv, NC, C).to(dtype)
+        g_t = g_t.reshape(B, Hv, NC, C).float()
 
-    beta_ = b.to(dtype)
-    k_beta = (k * beta_.unsqueeze(-1)).to(dtype)
-    v_beta = (v * beta_.unsqueeze(-1)).to(dtype)
     cum_decay = g_t.cumsum(dim=3)  # FP32
+    gates_ok = (
+        _gates_enabled()
+        and _gates_module().eligible(q, k, v, b, cum_decay)
+    )
+    if gates_ok:
+        (
+            k_beta,
+            v_beta,
+            decayed_k_beta,
+            q_s,
+            k_s,
+            chunk_decay,
+        ) = _gates_module().gate_prep(q, k, v, b, cum_decay)
+    else:
+        beta_ = b.to(dtype)
+        k_beta = (k * beta_.unsqueeze(-1)).to(dtype)
+        v_beta = (v * beta_.unsqueeze(-1)).to(dtype)
     pairwise_d = _pairwise_d(cum_decay, dtype, q.device, C)
     ut = (k_beta @ k.transpose(-1, -2)) * pairwise_d
     intra = (q @ k.transpose(-1, -2)) * pairwise_d
-    g_exp = cum_decay.exp()
-    g_exp_d = g_exp.to(dtype)
-    decayed_k_beta = k_beta * g_exp_d.unsqueeze(-1)
+    if not gates_ok:
+        g_exp = cum_decay.exp()
+        g_exp_d = g_exp.to(dtype)
+        decayed_k_beta = k_beta * g_exp_d.unsqueeze(-1)
     # One triangular solve for both [v_beta, decayed_k_beta] right-hand sides.
     L = ut.float()
     B_, H_, NC_, C_, _ = L.shape
@@ -231,15 +408,29 @@ def _chunk_gated_delta_rule_single_impl(
     new_values = new_values.to(dtype)
     k_cumdecay = k_cumdecay.to(dtype)
 
-    q = q * g_exp_d.unsqueeze(-1)
-    k = k * (cum_decay[..., -1:] - cum_decay).exp().to(dtype).unsqueeze(-1)
-    chunk_decay = cum_decay[..., -1].exp().to(dtype)
+    if not gates_ok:
+        q_s = q * g_exp_d.unsqueeze(-1)
+        k_s = k * (cum_decay[..., -1:] - cum_decay).exp().to(dtype).unsqueeze(-1)
+        chunk_decay = cum_decay[..., -1].exp().to(dtype)
+    if (
+        _scan_fusion_enabled()
+        and initial_state is None
+        and not output_final_state
+        and q_s.is_cuda
+        and q_s.dtype == torch.float16
+    ):
+        o = _ChunkScanFunction.apply(
+            q_s, intra, new_values, k_cumdecay, k_s, chunk_decay
+        )
+        out = o.reshape(B, Hv, TP, Dv)[:, :, :T]
+        out = out.transpose(1, 2).contiguous().to(dtype)
+        return out, None
     if initial_state is None:
-        state = torch.zeros(B, Hv, Dk, Dv, device=q.device, dtype=dtype)
+        state = torch.zeros(B, Hv, Dk, Dv, device=q_s.device, dtype=dtype)
     else:
         state = initial_state.to(dtype)
-    q_u = q.unbind(dim=2)
-    k_u = k.unbind(dim=2)
+    q_u = q_s.unbind(dim=2)
+    k_u = k_s.unbind(dim=2)
     k_cum_u = k_cumdecay.unbind(dim=2)
     intra_u = intra.unbind(dim=2)
     new_u = new_values.unbind(dim=2)
@@ -447,6 +638,18 @@ def maybe_enable_sm70_gdn(model=None):
     _SM70_ENABLED = True
     if os.environ.get("UNSLOTH_SM70_FUSED_NORM", "1") != "0":
         _fused_ops().patch_fused_gdn_ops()
+    if model is not None and os.environ.get("UNSLOTH_SM70_FUSED_PROJ", "1") != "0":
+        try:
+            from ._sm70_proj_fusion import patch_projection_lora
+
+            n_proj = patch_projection_lora(model)
+            print(
+                "Unsloth: SM70 projection LoRA fusion enabled; "
+                f"patched {n_proj} projection layers.",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"Unsloth: SM70 projection LoRA fusion skipped: {exc}", flush=True)
     # The validated path is dense/padded. An unset choice would otherwise be
     # resolved to padding-free on unmeasured SM70 and hit the varlen experiment.
     if not os.environ.get("UNSLOTH_PADDING_CHOICE", "").strip():
