@@ -771,33 +771,66 @@ def _chunk_gdn_packed(query, key, value, g, beta, cu_seqlens, chunk_size=64,
         k = _l2norm(k)
     else:
         q = q * (Dk ** -0.5)
-    k_beta = (k * b.unsqueeze(-1)).to(dtype)
-    v_beta = (v * b.unsqueeze(-1)).to(dtype)
-    cum_decay = gt.cumsum(dim=2)
-    upper = torch.ones(C, C, device=q.device, dtype=torch.bool).triu(1)
-    pairwise = (
-        (cum_decay.unsqueeze(-1) - cum_decay.unsqueeze(-2))
-        .masked_fill(upper, float("-inf"))
-        .exp()
+    N_, H_ = q.shape[:2]
+    # Reuse the fused gate kernel and paired triangular solve on the packed
+    # chunk batch; the kernel layout is [B=1, H, N, C, D].
+    q5 = q.permute(1, 0, 2, 3).unsqueeze(0).contiguous()
+    k5 = k.permute(1, 0, 2, 3).unsqueeze(0).contiguous()
+    v5 = v.permute(1, 0, 2, 3).unsqueeze(0).contiguous()
+    b5 = b.permute(1, 0, 2).unsqueeze(0).contiguous()
+    cum5 = gt.permute(1, 0, 2).unsqueeze(0).contiguous().cumsum(dim=3)
+    gates_ok = (
+        _gates_enabled()
+        and _gates_module().eligible(q5, k5, v5, b5, cum5)
     )
-    pairwise_d = pairwise.to(dtype)
+    if gates_ok:
+        kb5, vb5, dkb5, qs5, ks5, cd5 = _gates_module().gate_prep(
+            q5, k5, v5, b5, cum5
+        )
+        k_beta = kb5[0].permute(1, 0, 2, 3)
+        v_beta = vb5[0].permute(1, 0, 2, 3)
+        decayed_k_beta = dkb5[0].permute(1, 0, 2, 3)
+        q_s = qs5[0].permute(1, 0, 2, 3)
+        k_s = ks5[0].permute(1, 0, 2, 3)
+        chunk_decay = cd5[0].transpose(0, 1)
+        cum_decay = cum5[0].permute(1, 0, 2)
+    else:
+        k_beta = (k * b.unsqueeze(-1)).to(dtype)
+        v_beta = (v * b.unsqueeze(-1)).to(dtype)
+        cum_decay = gt.cumsum(dim=2)
+        g_exp = cum_decay.exp()
+        decayed_k_beta = k_beta * g_exp.to(dtype).unsqueeze(-1)
+        q_s = q * g_exp.to(dtype).unsqueeze(-1)
+        k_s = k * (cum_decay[:, :, -1:] - cum_decay).exp().to(dtype).unsqueeze(-1)
+        chunk_decay = cum_decay[:, :, -1].exp().to(dtype)
+    pairwise_d = _pairwise_d(cum_decay, dtype, q.device, C)
     ut = (k_beta @ k.transpose(-1, -2)) * pairwise_d
     intra = (q @ k.transpose(-1, -2)) * pairwise_d
-    g_exp = cum_decay.exp()
-    decayed_k_beta = k_beta * g_exp.to(dtype).unsqueeze(-1)
     L = ut.float()
     N, H, _, _ = L.shape
-    new_values = torch.linalg.solve_triangular(
-        L.reshape(N * H, C, C), v_beta.reshape(N * H, C, Dv).float(),
-        upper=False, unitriangular=True,
-    ).to(dtype).reshape(N, H, C, Dv)
-    k_cumdecay = torch.linalg.solve_triangular(
-        L.reshape(N * H, C, C), decayed_k_beta.reshape(N * H, C, Dk).float(),
-        upper=False, unitriangular=True,
-    ).to(dtype).reshape(N, H, C, Dk)
-    q = q * g_exp.to(dtype).unsqueeze(-1)
-    k = k * (cum_decay[:, :, -1:] - cum_decay).exp().to(dtype).unsqueeze(-1)
-    chunk_decay = cum_decay[:, :, -1].exp().to(dtype)  # [N, H]
+    M_ = N * H
+    if (
+        os.environ.get("UNSLOTH_SM70_FUSED_SOLVE", "1") != "0"
+        and hasattr(_fused_ops(), "fused_inv_tri_solve_pair")
+    ):
+        new_values, k_cumdecay = _fused_ops().fused_inv_tri_solve_pair(
+            L.reshape(M_, C, C),
+            v_beta.contiguous().reshape(M_, C, Dv).float(),
+            decayed_k_beta.contiguous().reshape(M_, C, Dk).float(),
+        )
+        new_values = new_values.to(dtype).reshape(N, H, C, Dv)
+        k_cumdecay = k_cumdecay.to(dtype).reshape(N, H, C, Dk)
+    else:
+        new_values = torch.linalg.solve_triangular(
+            L.reshape(M_, C, C), v_beta.reshape(M_, C, Dv).float(),
+            upper=False, unitriangular=True,
+        ).to(dtype).reshape(N, H, C, Dv)
+        k_cumdecay = torch.linalg.solve_triangular(
+            L.reshape(M_, C, C), decayed_k_beta.reshape(M_, C, Dk).float(),
+            upper=False, unitriangular=True,
+        ).to(dtype).reshape(N, H, C, Dk)
+    q = q_s
+    k = k_s
     nseq = len(lengths)
     state = torch.zeros(nseq, Hv, Dk, Dv, device=q.device, dtype=dtype)
     out_chunks = new_values  # placeholder
