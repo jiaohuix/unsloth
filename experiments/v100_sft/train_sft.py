@@ -176,6 +176,8 @@ def main():
                         help="QLoRA: frozen NF4 4-bit base, 16-bit LoRA adapters")
     parser.add_argument("--load-in-8bit", action="store_true",
                         help="8-bit frozen base path (bitsandbytes fallback on SM70)")
+    parser.add_argument("--rotated-int8-base", action="store_true",
+                        help="W8A16 frozen base: rotated int8 weights + FP16 LoRA")
     parser.add_argument("--train-file", default=None)
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--dtype", choices=["fp16", "bf16", "auto"], default="auto")
@@ -229,8 +231,8 @@ def main():
     parser.add_argument("--profile-num-steps", type=int, default=1)
     parser.add_argument("--profile-with-stack", action="store_true")
     args = parser.parse_args()
-    if args.load_in_4bit and args.load_in_8bit:
-        parser.error("--load-in-4bit and --load-in-8bit are mutually exclusive")
+    if sum(bool(x) for x in (args.load_in_4bit, args.load_in_8bit, args.rotated_int8_base)) > 1:
+        parser.error("only one base-loading mode may be selected")
 
     # Explicit backend choice also controls the core auto-detection added for
     # SM70. "stock" must stay stock for A/B runs even on a V100.
@@ -285,6 +287,10 @@ def main():
         use_rslora=False,
         loftq_config=None,
     )
+    if args.rotated_int8_base:
+        from unsloth.models._sm70_rotated_int8 import quantize_rotated_int8
+        n_rot, skipped_rot = quantize_rotated_int8(model)
+        print(json.dumps({"event": "rotated_int8_base", "quantized": n_rot, "skipped": skipped_rot[:8]}), flush=True)
     if args.gdn_backend == "sm70_torch":
         from unsloth.models import _gdn_sm70 as sm70_gdn
 
