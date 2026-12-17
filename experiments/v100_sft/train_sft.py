@@ -43,7 +43,7 @@ def percentile(values, p):
     return values[f] + (values[c] - values[f]) * (k - f)
 
 
-def apply_selective_gc(model, kind):
+def apply_selective_gc(model, kind, skip_gdn=0):
     """Checkpoint only attention/GDN or MLP inside each decoder layer.
 
     The whole-layer checkpoint is disabled first; the selected submodule is
@@ -52,9 +52,10 @@ def apply_selective_gc(model, kind):
     submodule, retain the other submodule's activations) adapted to the two
     block types in Qwen3.5.
     """
-    if kind not in ("attn", "mlp"):
+    if kind not in ("attn", "mlp", "gdn"):
         raise ValueError(f"unknown selective GC kind: {kind}")
     count = 0
+    gdn_index = 0
     for module in model.modules():
         if not type(module).__name__.endswith("DecoderLayer"):
             continue
@@ -66,11 +67,20 @@ def apply_selective_gc(model, kind):
                 target = getattr(module, name, None)
                 if target is not None:
                     targets.append(target)
+        elif kind == "gdn":
+            target = getattr(module, "linear_attn", None)
+            if target is not None:
+                targets.append(target)
         else:
             target = getattr(module, "mlp", None)
             if target is not None:
                 targets.append(target)
         for target in targets:
+            if kind in ("attn", "gdn") and target is getattr(module, "linear_attn", None):
+                this_gdn = gdn_index
+                gdn_index += 1
+                if this_gdn < skip_gdn:
+                    continue
             original = target.forward
 
             def make_wrapper(orig, owner):
@@ -270,9 +280,11 @@ def main():
     parser.add_argument("--sampling-strategy", choices=["random", "group_by_length"], default="random")
     parser.add_argument("--gc-skip-every", type=int, default=0)
     parser.add_argument(
-        "--selective-gc", choices=["none", "attn", "mlp"], default="none",
-        help="checkpoint only attn/GDN or MLP per decoder layer (whole-layer GC disabled)",
+        "--selective-gc", choices=["none", "attn", "mlp", "gdn"], default="none",
+        help="checkpoint only attn/GDN, MLP, or GDN per decoder layer (whole-layer GC disabled)",
     )
+    parser.add_argument("--selective-gc-skip-gdn", type=int, default=0,
+                        help="with attn/gdn selective GC, leave the first N GDN modules uncheckpointed")
     parser.add_argument("--pad-to-multiple", type=int, default=0)
     parser.add_argument("--gc-every-n-layers", type=int, default=1)
     parser.add_argument("--expandable-segments", action="store_true")
@@ -500,8 +512,9 @@ def main():
         print(json.dumps({"event": "no_forced_float32"}), flush=True)
 
     if args.selective_gc != "none":
-        n_sel = apply_selective_gc(trainer.model, args.selective_gc)
-        print(json.dumps({"event": "selective_gc", "kind": args.selective_gc, "modules": n_sel}), flush=True)
+        n_sel = apply_selective_gc(trainer.model, args.selective_gc, args.selective_gc_skip_gdn)
+        print(json.dumps({"event": "selective_gc", "kind": args.selective_gc,
+                          "modules": n_sel, "skip_gdn": args.selective_gc_skip_gdn}), flush=True)
 
     if args.gc_skip_every > 0:
         skipped = 0
