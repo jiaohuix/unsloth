@@ -773,12 +773,14 @@ def _chunk_gdn_packed(query, key, value, g, beta, cu_seqlens, chunk_size=64,
         q = q * (Dk ** -0.5)
     N_, H_ = q.shape[:2]
     # Reuse the fused gate kernel and paired triangular solve on the packed
-    # chunk batch; the kernel layout is [B=1, H, N, C, D].
-    q5 = q.permute(1, 0, 2, 3).unsqueeze(0).contiguous()
-    k5 = k.permute(1, 0, 2, 3).unsqueeze(0).contiguous()
-    v5 = v.permute(1, 0, 2, 3).unsqueeze(0).contiguous()
-    b5 = b.permute(1, 0, 2).unsqueeze(0).contiguous()
-    cum5 = gt.permute(1, 0, 2).unsqueeze(0).contiguous().cumsum(dim=3)
+    # chunk batch.  The gate kernel only needs contiguous rows; keep the
+    # packed layout [N, H, C, D] by viewing it as [B=1, N, H, C, D] (no H/N
+    # permutation copies), with beta/cum[:, :, :, :] matching row order.
+    q5 = q.unsqueeze(0)
+    k5 = k.unsqueeze(0)
+    v5 = v.unsqueeze(0)
+    b5 = b.unsqueeze(0)
+    cum5 = gt.unsqueeze(0).cumsum(dim=-1)
     gates_ok = (
         _gates_enabled()
         and _gates_module().eligible(q5, k5, v5, b5, cum5)
@@ -787,13 +789,13 @@ def _chunk_gdn_packed(query, key, value, g, beta, cu_seqlens, chunk_size=64,
         kb5, vb5, dkb5, qs5, ks5, cd5 = _gates_module().gate_prep(
             q5, k5, v5, b5, cum5
         )
-        k_beta = kb5[0].permute(1, 0, 2, 3)
-        v_beta = vb5[0].permute(1, 0, 2, 3)
-        decayed_k_beta = dkb5[0].permute(1, 0, 2, 3)
-        q_s = qs5[0].permute(1, 0, 2, 3)
-        k_s = ks5[0].permute(1, 0, 2, 3)
-        chunk_decay = cd5[0].transpose(0, 1)
-        cum_decay = cum5[0].permute(1, 0, 2)
+        k_beta = kb5.squeeze(0)
+        v_beta = vb5.squeeze(0)
+        decayed_k_beta = dkb5.squeeze(0)
+        q_s = qs5.squeeze(0)
+        k_s = ks5.squeeze(0)
+        chunk_decay = cd5.squeeze(0)
+        cum_decay = cum5.squeeze(0)
     else:
         k_beta = (k * b.unsqueeze(-1)).to(dtype)
         v_beta = (v * b.unsqueeze(-1)).to(dtype)
@@ -815,8 +817,8 @@ def _chunk_gdn_packed(query, key, value, g, beta, cu_seqlens, chunk_size=64,
     ):
         new_values, k_cumdecay = _fused_ops().fused_inv_tri_solve_pair(
             L.reshape(M_, C, C),
-            v_beta.contiguous().reshape(M_, C, Dv).float(),
-            decayed_k_beta.contiguous().reshape(M_, C, Dk).float(),
+            v_beta.reshape(M_, C, Dv).float(),
+            decayed_k_beta.reshape(M_, C, Dk).float(),
         )
         new_values = new_values.to(dtype).reshape(N, H, C, Dv)
         k_cumdecay = k_cumdecay.to(dtype).reshape(N, H, C, Dk)
