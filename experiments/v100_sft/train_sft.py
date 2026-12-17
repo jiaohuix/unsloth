@@ -24,6 +24,7 @@ if "--expandable-segments" in sys.argv:
 
 import unsloth  # must be imported before transformers
 import torch
+from torch.utils.checkpoint import checkpoint as _torch_checkpoint
 from datasets import Dataset
 from trl import SFTConfig, SFTTrainer
 from transformers import TrainerCallback
@@ -40,6 +41,55 @@ def percentile(values, p):
     f = int(k)
     c = min(f + 1, len(values) - 1)
     return values[f] + (values[c] - values[f]) * (k - f)
+
+
+def apply_selective_gc(model, kind):
+    """Checkpoint only attention/GDN or MLP inside each decoder layer.
+
+    The whole-layer checkpoint is disabled first; the selected submodule is
+    then wrapped with non-reentrant activation checkpointing. This is the
+    selective activation recomputation idea (recompute the small/expensive
+    submodule, retain the other submodule's activations) adapted to the two
+    block types in Qwen3.5.
+    """
+    if kind not in ("attn", "mlp"):
+        raise ValueError(f"unknown selective GC kind: {kind}")
+    count = 0
+    for module in model.modules():
+        if not type(module).__name__.endswith("DecoderLayer"):
+            continue
+        if hasattr(module, "gradient_checkpointing"):
+            module.gradient_checkpointing = False
+        targets = []
+        if kind == "attn":
+            for name in ("linear_attn", "self_attn"):
+                target = getattr(module, name, None)
+                if target is not None:
+                    targets.append(target)
+        else:
+            target = getattr(module, "mlp", None)
+            if target is not None:
+                targets.append(target)
+        for target in targets:
+            original = target.forward
+
+            def make_wrapper(orig, owner):
+                def wrapped(*args, **kwargs):
+                    if not owner.training or not torch.is_grad_enabled():
+                        return orig(*args, **kwargs)
+                    hidden = kwargs.pop("hidden_states", None)
+                    if hidden is not None:
+                        args = (hidden,) + args
+                    if not any(isinstance(a, torch.Tensor) and a.requires_grad for a in args):
+                        return orig(*args, **kwargs)
+                    return _torch_checkpoint(
+                        lambda *a: orig(*a, **kwargs), *args, use_reentrant=False
+                    )
+                return wrapped
+
+            target.forward = make_wrapper(original, target)
+            count += 1
+    return count
 
 
 def git_commit(path):
@@ -219,9 +269,15 @@ def main():
     )
     parser.add_argument("--sampling-strategy", choices=["random", "group_by_length"], default="random")
     parser.add_argument("--gc-skip-every", type=int, default=0)
+    parser.add_argument(
+        "--selective-gc", choices=["none", "attn", "mlp"], default="none",
+        help="checkpoint only attn/GDN or MLP per decoder layer (whole-layer GC disabled)",
+    )
     parser.add_argument("--pad-to-multiple", type=int, default=0)
     parser.add_argument("--gc-every-n-layers", type=int, default=1)
     parser.add_argument("--expandable-segments", action="store_true")
+    parser.add_argument("--no-forced-float32", action="store_true",
+                        help="experimental: keep Qwen3.5 in FP16/autocast instead of Unsloth forced-float32")
     parser.add_argument("--block-compile", action="store_true")
     parser.add_argument(
         "--gdn-variant", choices=["current", "v2", "zoo"], default="current",
@@ -280,7 +336,8 @@ def main():
         lora_dropout=args.lora_dropout,
         target_modules=[m.strip() for m in args.target_modules.split(",") if m.strip()],
         use_gradient_checkpointing=(
-            False if args.gradient_checkpointing == "off"
+            False
+            if args.gradient_checkpointing == "off" or args.selective_gc != "none"
             else True if args.gradient_checkpointing == "standard"
             else "unsloth"
         ),
@@ -404,10 +461,13 @@ def main():
             pad_to_multiple_of=(args.pad_to_multiple or None),
             train_sampling_strategy=args.sampling_strategy,
             length_column_name="length",
-            gradient_checkpointing=(args.gradient_checkpointing == "standard"),
+            gradient_checkpointing=(
+                args.gradient_checkpointing == "standard" and args.selective_gc == "none"
+            ),
             gradient_checkpointing_kwargs=(
                 {"every_n_layers": args.gc_every_n_layers}
-                if args.gradient_checkpointing == "standard" else None
+                if args.gradient_checkpointing == "standard" and args.selective_gc == "none"
+                else None
             ),
             disable_tqdm=True,
         ),
@@ -430,6 +490,18 @@ def main():
         from unsloth.models._block_compile import patch_block_compile
         _wrapped = patch_block_compile(trainer.model)
         print({"event": "block_compile", "wrapped_classes": [str(c) for c in _wrapped]}, flush=True)
+
+    if args.no_forced_float32:
+        os.environ["UNSLOTH_FORCE_FLOAT32"] = "0"
+        for _m in trainer.model.modules():
+            if "_unsloth_forced_float32" in getattr(_m, "__dict__", {}):
+                _m._unsloth_forced_float32 = False
+        trainer.model._unsloth_forced_float32 = False
+        print(json.dumps({"event": "no_forced_float32"}), flush=True)
+
+    if args.selective_gc != "none":
+        n_sel = apply_selective_gc(trainer.model, args.selective_gc)
+        print(json.dumps({"event": "selective_gc", "kind": args.selective_gc, "modules": n_sel}), flush=True)
 
     if args.gc_skip_every > 0:
         skipped = 0
