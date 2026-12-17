@@ -43,17 +43,38 @@ def percentile(values, p):
     return values[f] + (values[c] - values[f]) * (k - f)
 
 
-def apply_selective_gc(model, kind, skip_gdn=0):
-    """Checkpoint only attention/GDN or MLP inside each decoder layer.
+def apply_selective_gc(model, kind, skip_gdn=0, gdn_core_layers=0):
+    """Selective activation recomputation for Qwen3.5 decoder blocks.
 
-    The whole-layer checkpoint is disabled first; the selected submodule is
-    then wrapped with non-reentrant activation checkpointing. This is the
-    selective activation recomputation idea (recompute the small/expensive
-    submodule, retain the other submodule's activations) adapted to the two
-    block types in Qwen3.5.
+    kind == "attn": checkpoint GDN + full-attention submodules.
+    kind == "mlp":  checkpoint MLP submodule.
+    kind == "gdn":  checkpoint GDN submodules (leave MLP/full-attention normal).
+    For GDN targets, the first ``skip_gdn`` layers are left uncheckpointed, the
+    next ``gdn_core_layers`` checkpoint only the chunk core (projections kept),
+    and the rest get the whole-GDN checkpoint.
     """
     if kind not in ("attn", "mlp", "gdn"):
         raise ValueError(f"unknown selective GC kind: {kind}")
+    core_state = {"active": False}
+    if kind in ("attn", "gdn") and gdn_core_layers > 0:
+        def wrap_core(orig):
+            def core_call(q, k, v, g, beta, **kwargs):
+                if core_state["active"] and torch.is_grad_enabled() and any(
+                    isinstance(t, torch.Tensor) and t.requires_grad for t in (q, k, v, g, beta)
+                ):
+                    return _torch_checkpoint(
+                        lambda qq, kk, vv, gg, bb: orig(qq, kk, vv, gg, bb, **kwargs),
+                        q, k, v, g, beta, use_reentrant=False,
+                    )
+                return orig(q, k, v, g, beta, **kwargs)
+            core_call._unsloth_selective_core = True
+            return core_call
+        for _name, _mod in list(sys.modules.items()):
+            orig = getattr(_mod, "torch_chunk_gated_delta_rule", None)
+            if orig is None or getattr(orig, "_unsloth_selective_core", False):
+                continue
+            setattr(_mod, "torch_chunk_gated_delta_rule", wrap_core(orig))
+
     count = 0
     gdn_index = 0
     for module in model.modules():
@@ -76,10 +97,27 @@ def apply_selective_gc(model, kind, skip_gdn=0):
             if target is not None:
                 targets.append(target)
         for target in targets:
-            if kind in ("attn", "gdn") and target is getattr(module, "linear_attn", None):
+            is_gdn = target is getattr(module, "linear_attn", None)
+            if is_gdn and kind in ("attn", "gdn"):
                 this_gdn = gdn_index
                 gdn_index += 1
                 if this_gdn < skip_gdn:
+                    continue
+                if this_gdn < skip_gdn + gdn_core_layers:
+                    original = target.forward
+
+                    def make_outer(orig):
+                        def outer(*args, **kwargs):
+                            prev = core_state["active"]
+                            core_state["active"] = True
+                            try:
+                                return orig(*args, **kwargs)
+                            finally:
+                                core_state["active"] = prev
+                        return outer
+
+                    target.forward = make_outer(original)
+                    count += 1
                     continue
             original = target.forward
 
@@ -100,7 +138,6 @@ def apply_selective_gc(model, kind, skip_gdn=0):
             target.forward = make_wrapper(original, target)
             count += 1
     return count
-
 
 def git_commit(path):
     try:
@@ -285,6 +322,8 @@ def main():
     )
     parser.add_argument("--selective-gc-skip-gdn", type=int, default=0,
                         help="with attn/gdn selective GC, leave the first N GDN modules uncheckpointed")
+    parser.add_argument("--gdn-core-layers", type=int, default=0,
+                        help="after skipped GDN layers, checkpoint only the GDN chunk core for the next N layers (projections kept)")
     parser.add_argument("--pad-to-multiple", type=int, default=0)
     parser.add_argument("--gc-every-n-layers", type=int, default=1)
     parser.add_argument("--expandable-segments", action="store_true")
@@ -512,9 +551,11 @@ def main():
         print(json.dumps({"event": "no_forced_float32"}), flush=True)
 
     if args.selective_gc != "none":
-        n_sel = apply_selective_gc(trainer.model, args.selective_gc, args.selective_gc_skip_gdn)
+        n_sel = apply_selective_gc(trainer.model, args.selective_gc,
+                                   args.selective_gc_skip_gdn, args.gdn_core_layers)
         print(json.dumps({"event": "selective_gc", "kind": args.selective_gc,
-                          "modules": n_sel, "skip_gdn": args.selective_gc_skip_gdn}), flush=True)
+                          "modules": n_sel, "skip_gdn": args.selective_gc_skip_gdn,
+                          "gdn_core_layers": args.gdn_core_layers}), flush=True)
 
     if args.gc_skip_every > 0:
         skipped = 0
