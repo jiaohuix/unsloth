@@ -192,6 +192,36 @@ def _make_split_attention_wrapper(orig, owner):
     return wrapped
 
 
+def _dynamic_gc_counts(length, attn0, mlp0):
+    """Length-aware checkpoint counts.
+
+    UNSLOTH_GC_DYNAMIC_LEVELS: comma-separated ``T:attn:mlp`` entries; the
+    smallest threshold >= the padded sequence length selects its counts.
+    UNSLOTH_GC_DYNAMIC_ALL_T: shorthand for ``T:0:0`` below this length.
+    Above any matching threshold the static base counts are kept.
+    """
+    levels = os.environ.get("UNSLOTH_GC_DYNAMIC_LEVELS", "").strip()
+    if levels:
+        parsed = []
+        for item in levels.split(","):
+            parts = item.strip().split(":")
+            if len(parts) != 3:
+                continue
+            try:
+                parsed.append((float(parts[0]), int(parts[1]), int(parts[2])))
+            except ValueError:
+                continue
+        parsed.sort(key=lambda x: x[0])
+        for threshold, attn, mlp in parsed:
+            if length <= threshold:
+                return attn, mlp
+        return attn0, mlp0
+    all_t = float(os.environ.get("UNSLOTH_GC_DYNAMIC_ALL_T", "0") or 0)
+    if all_t > 0 and length <= all_t:
+        return 0, 0
+    return attn0, mlp0
+
+
 def apply_selective_gc(model, kind, skip_gdn=0, gdn_core_layers=0, gc_attn_layers=0, gc_mlp_layers=0):
     """Selective activation recomputation for Qwen3.5 decoder blocks.
 
@@ -225,6 +255,7 @@ def apply_selective_gc(model, kind, skip_gdn=0, gdn_core_layers=0, gc_attn_layer
             setattr(_mod, "torch_chunk_gated_delta_rule", wrap_core(orig))
 
     count = 0
+    dynamic = os.environ.get("UNSLOTH_GC_DYNAMIC", "0") != "0"
     gdn_index = 0
     attn_index = 0
     mlp_index = 0
@@ -267,9 +298,9 @@ def apply_selective_gc(model, kind, skip_gdn=0, gdn_core_layers=0, gc_attn_layer
             if is_mlp:
                 this_mlp = mlp_index
                 mlp_index += 1
-            if is_attn and gc_attn_layers > 0 and this_attn >= gc_attn_layers:
+            if not dynamic and is_attn and gc_attn_layers > 0 and this_attn >= gc_attn_layers:
                 continue
-            if is_mlp and gc_mlp_layers > 0 and this_mlp >= gc_mlp_layers:
+            if not dynamic and is_mlp and gc_mlp_layers > 0 and this_mlp >= gc_mlp_layers:
                 continue
             if is_gdn and kind in ("attn", "gdn", "gdn_mlp", "attn_mlp"):
                 this_gdn = gdn_index
@@ -294,7 +325,11 @@ def apply_selective_gc(model, kind, skip_gdn=0, gdn_core_layers=0, gc_attn_layer
                     continue
             original = target.forward
 
-            def make_wrapper(orig, owner, skip_down_recompute=False, skip_proj_recompute=None):
+            def make_wrapper(
+                orig, owner, skip_down_recompute=False, skip_proj_recompute=None,
+                is_attn_target=False, is_mlp_target=False,
+                attn_idx=0, mlp_idx=0,
+            ):
                 def wrapped(*args, **kwargs):
                     if not owner.training or not torch.is_grad_enabled():
                         return orig(*args, **kwargs)
@@ -303,6 +338,19 @@ def apply_selective_gc(model, kind, skip_gdn=0, gdn_core_layers=0, gc_attn_layer
                         args = (hidden,) + args
                     if not any(isinstance(a, torch.Tensor) and a.requires_grad for a in args):
                         return orig(*args, **kwargs)
+                    if dynamic:
+                        length = (
+                            args[0].shape[1]
+                            if args and isinstance(args[0], torch.Tensor) and args[0].ndim > 1
+                            else 0
+                        )
+                        dyn_attn, dyn_mlp = _dynamic_gc_counts(
+                            length, gc_attn_layers, gc_mlp_layers
+                        )
+                        if is_attn_target and attn_idx >= dyn_attn:
+                            return orig(*args, **kwargs)
+                        if is_mlp_target and mlp_idx >= dyn_mlp:
+                            return orig(*args, **kwargs)
                     ckpt_kwargs = {}
                     if skip_down_recompute:
                         ckpt_kwargs["context_fn"] = lambda: (
@@ -339,6 +387,10 @@ def apply_selective_gc(model, kind, skip_gdn=0, gdn_core_layers=0, gc_attn_layer
                     target,
                     skip_down_recompute=(target is getattr(module, "mlp", None)),
                     skip_proj_recompute=_attn_proj,
+                    is_attn_target=is_attn,
+                    is_mlp_target=is_mlp,
+                    attn_idx=this_attn if is_attn else 0,
+                    mlp_idx=this_mlp if is_mlp else 0,
                 )
             count += 1
     return count
@@ -368,6 +420,7 @@ class CountingSFTTrainer(SFTTrainer):
         self.step_end_times = []
         self.fwd_times = []
         self.bwd_times = []
+        self.micro_seq_lens = []
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         if "attention_mask" in inputs:
@@ -376,6 +429,7 @@ class CountingSFTTrainer(SFTTrainer):
             self.token_counter += int(inputs["input_ids"].numel())
         if "input_ids" in inputs:
             self.padded_token_counter += int(inputs["input_ids"].numel())
+            self.micro_seq_lens.append(int(inputs["input_ids"].shape[1]))
         if "labels" in inputs:
             self.supervised_counter += int((inputs["labels"] != -100).sum().item())
         self.micro_counter += 1
@@ -1042,6 +1096,7 @@ def main():
         ),
         "forward_times_s": trainer.fwd_times,
         "backward_times_s": trainer.bwd_times,
+        "micro_padded_seq_lens": trainer.micro_seq_lens,
         "micro_step_time_s": {
             "median": percentile(timed, 0.5),
             "p90": percentile(timed, 0.9),
