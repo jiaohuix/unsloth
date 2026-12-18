@@ -615,6 +615,14 @@ def main():
     elif args.gdn_backend == "sm70_torch":
         os.environ.setdefault("UNSLOTH_GDN_SM70_TORCH", "1")
 
+    try:
+        from unsloth.models._sm70_fp32out import patch_fp32out_mm
+        _fp32out = patch_fp32out_mm()
+        if _fp32out:
+            print(json.dumps({"event": "sm70_fp32out_mm", "patched": _fp32out}), flush=True)
+    except Exception:
+        pass
+
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed_all(args.seed)
