@@ -112,7 +112,9 @@ class _RMSNormGatedFunction(torch.autograd.Function):
     def forward(ctx, x, gate, weight, eps):
         N, D = x.shape
         BLOCK_D = triton.next_power_of_2(D)
-        BLOCK_M = 8
+        # 8 rows x 4096 cols per program spills badly on V100; the measured
+        # optimum is 1 row for D>=2048, 4 rows for D~1024, 8 below.
+        BLOCK_M = 1 if BLOCK_D >= 2048 else (4 if BLOCK_D >= 1024 else 8)
         y = torch.empty_like(x)
         inv = torch.empty(N, dtype=torch.float32, device=x.device)
         grid = (triton.cdiv(N, BLOCK_M),)
@@ -130,7 +132,7 @@ class _RMSNormGatedFunction(torch.autograd.Function):
         x, gate, weight, inv = ctx.saved_tensors
         N, D = x.shape
         BLOCK_D = triton.next_power_of_2(D)
-        BLOCK_M = 8
+        BLOCK_M = 1 if BLOCK_D >= 2048 else (4 if BLOCK_D >= 1024 else 8)
         dx = torch.empty_like(x)
         dg = torch.empty_like(gate)
         grid = (min(triton.cdiv(N, BLOCK_M), 1024),)
@@ -141,11 +143,16 @@ class _RMSNormGatedFunction(torch.autograd.Function):
             dict(D=D, BLOCK_D=BLOCK_D, BLOCK_M=BLOCK_M),
             x.device, num_warps=4,
         )
-        dw = torch.empty(D, dtype=torch.float32, device=x.device)
-        _launch(
-            _sum_partials, (D,), [partials, dw, grid[0]], 2, dict(D=D),
-            x.device, num_warps=1,
-        )
+        if os.environ.get("UNSLOTH_SM70_PARTIAL_SUM_TORCH", "0") == "1":
+            # torch.sum is 2-4x faster than the one-program-per-column Triton
+            # reduction for these tall [<=1024, D] FP32 partial buffers.
+            dw = partials.sum(dim=0)
+        else:
+            dw = torch.empty(D, dtype=torch.float32, device=x.device)
+            _launch(
+                _sum_partials, (D,), [partials, dw, grid[0]], 2, dict(D=D),
+                x.device, num_warps=1,
+            )
         if weight.dtype != torch.float32:
             dw = dw.to(weight.dtype)
         return dx, dg, dw, None
@@ -328,11 +335,14 @@ class _RMSNormFunction(torch.autograd.Function):
             dict(D=D, BLOCK_D=BLOCK_D, BLOCK_M=BLOCK_M),
             x2.device, num_warps=4 if BLOCK_D <= 512 else 8,
         )
-        dw = torch.empty(D, dtype=torch.float32, device=x2.device)
-        _launch(
-            _sum_partials, (D,), [partials, dw, grid[0]], 2, dict(D=D),
-            x2.device, num_warps=1,
-        )
+        if os.environ.get("UNSLOTH_SM70_PARTIAL_SUM_TORCH", "0") == "1":
+            dw = partials.sum(dim=0)
+        else:
+            dw = torch.empty(D, dtype=torch.float32, device=x2.device)
+            _launch(
+                _sum_partials, (D,), [partials, dw, grid[0]], 2, dict(D=D),
+                x2.device, num_warps=1,
+            )
         if weight.dtype != torch.float32:
             dw = dw.to(weight.dtype)
         return dx.view(ctx.shape), dw, None
