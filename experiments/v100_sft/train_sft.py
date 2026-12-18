@@ -54,10 +54,10 @@ def apply_selective_gc(model, kind, skip_gdn=0, gdn_core_layers=0):
     next ``gdn_core_layers`` checkpoint only the chunk core (projections kept),
     and the rest get the whole-GDN checkpoint.
     """
-    if kind not in ("attn", "mlp", "gdn"):
+    if kind not in ("attn", "mlp", "gdn", "gdn_mlp"):
         raise ValueError(f"unknown selective GC kind: {kind}")
     core_state = {"active": False}
-    if kind in ("attn", "gdn") and gdn_core_layers > 0:
+    if kind in ("attn", "gdn", "gdn_mlp") and gdn_core_layers > 0:
         def wrap_core(orig):
             def core_call(q, k, v, g, beta, **kwargs):
                 if core_state["active"] and torch.is_grad_enabled() and any(
@@ -93,13 +93,18 @@ def apply_selective_gc(model, kind, skip_gdn=0, gdn_core_layers=0):
             target = getattr(module, "linear_attn", None)
             if target is not None:
                 targets.append(target)
+        elif kind == "gdn_mlp":
+            for name in ("linear_attn", "mlp"):
+                target = getattr(module, name, None)
+                if target is not None:
+                    targets.append(target)
         else:
             target = getattr(module, "mlp", None)
             if target is not None:
                 targets.append(target)
         for target in targets:
             is_gdn = target is getattr(module, "linear_attn", None)
-            if is_gdn and kind in ("attn", "gdn"):
+            if is_gdn and kind in ("attn", "gdn", "gdn_mlp"):
                 this_gdn = gdn_index
                 gdn_index += 1
                 if this_gdn < skip_gdn:
@@ -318,7 +323,7 @@ def main():
     parser.add_argument("--sampling-strategy", choices=["random", "group_by_length"], default="random")
     parser.add_argument("--gc-skip-every", type=int, default=0)
     parser.add_argument(
-        "--selective-gc", choices=["none", "attn", "mlp", "gdn"], default="none",
+        "--selective-gc", choices=["none", "attn", "mlp", "gdn", "gdn_mlp"], default="none",
         help="checkpoint only attn/GDN, MLP, or GDN per decoder layer (whole-layer GC disabled)",
     )
     parser.add_argument("--selective-gc-skip-gdn", type=int, default=0,
