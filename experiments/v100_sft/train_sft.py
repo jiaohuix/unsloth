@@ -92,7 +92,7 @@ def apply_selective_gc(model, kind, skip_gdn=0, gdn_core_layers=0, gc_attn_layer
                 if target is not None:
                     targets.append(target)
         elif kind == "attn_mlp":
-            for name in ("self_attn", "mlp"):
+            for name in ("linear_attn", "self_attn", "mlp"):
                 target = getattr(module, name, None)
                 if target is not None:
                     targets.append(target)
@@ -123,7 +123,7 @@ def apply_selective_gc(model, kind, skip_gdn=0, gdn_core_layers=0, gc_attn_layer
                 continue
             if is_mlp and gc_mlp_layers > 0 and this_mlp >= gc_mlp_layers:
                 continue
-            if is_gdn and kind in ("attn", "gdn", "gdn_mlp"):
+            if is_gdn and kind in ("attn", "gdn", "gdn_mlp", "attn_mlp"):
                 this_gdn = gdn_index
                 gdn_index += 1
                 if this_gdn < skip_gdn:
