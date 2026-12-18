@@ -14,6 +14,7 @@ import json
 import math
 from collections import defaultdict
 import os
+from contextlib import contextmanager, nullcontext
 import random
 import subprocess
 import sys
@@ -42,6 +43,41 @@ def percentile(values, p):
     f = int(k)
     c = min(f + 1, len(values) - 1)
     return values[f] + (values[c] - values[f]) * (k - f)
+
+
+@contextmanager
+def _skip_proj_recompute_context(proj):
+    try:
+        from unsloth.models._sm70_proj_fusion import skip_proj_recompute
+    except Exception:
+        yield
+        return
+    with skip_proj_recompute(proj):
+        yield
+
+
+@contextmanager
+def _skip_down_recompute_context():
+    """Let fast_lora skip the MLP down projection during a selective-GC recompute.
+
+    The checkpointed function is only the MLP; its output is unobserved during
+    replay and LoRA_MLP.backward rebuilds e/g/loRA gradients without h.
+    """
+    if os.environ.get("UNSLOTH_GC_SKIP_MLP_DOWN", "1") == "0":
+        yield
+        return
+    try:
+        from unsloth.kernels import fast_lora
+    except Exception:
+        yield
+        return
+    tls = fast_lora._SKIP_DOWN_TLS
+    old = getattr(tls, "active", False)
+    tls.active = True
+    try:
+        yield
+    finally:
+        tls.active = old
 
 
 def apply_selective_gc(model, kind, skip_gdn=0, gdn_core_layers=0, gc_attn_layers=0, gc_mlp_layers=0):
@@ -146,7 +182,7 @@ def apply_selective_gc(model, kind, skip_gdn=0, gdn_core_layers=0, gc_attn_layer
                     continue
             original = target.forward
 
-            def make_wrapper(orig, owner):
+            def make_wrapper(orig, owner, skip_down_recompute=False, skip_proj_recompute=None):
                 def wrapped(*args, **kwargs):
                     if not owner.training or not torch.is_grad_enabled():
                         return orig(*args, **kwargs)
@@ -155,12 +191,37 @@ def apply_selective_gc(model, kind, skip_gdn=0, gdn_core_layers=0, gc_attn_layer
                         args = (hidden,) + args
                     if not any(isinstance(a, torch.Tensor) and a.requires_grad for a in args):
                         return orig(*args, **kwargs)
+                    ckpt_kwargs = {}
+                    if skip_down_recompute:
+                        ckpt_kwargs["context_fn"] = lambda: (
+                            nullcontext(), _skip_down_recompute_context()
+                        )
+                    elif skip_proj_recompute is not None:
+                        ckpt_kwargs["context_fn"] = lambda: (
+                            nullcontext(), _skip_proj_recompute_context(skip_proj_recompute)
+                        )
+                    ckpt_kwargs.setdefault("determinism_check", "none")
+                    ckpt_kwargs.setdefault(
+                        "preserve_rng_state",
+                        os.environ.get("UNSLOTH_GC_PRESERVE_RNG", "1") != "0",
+                    )
                     return _torch_checkpoint(
-                        lambda *a: orig(*a, **kwargs), *args, use_reentrant=False
+                        lambda *a: orig(*a, **kwargs), *args, use_reentrant=False, **ckpt_kwargs
                     )
                 return wrapped
 
-            target.forward = make_wrapper(original, target)
+            _attn_proj = None
+            if (
+                os.environ.get("UNSLOTH_GC_SKIP_ATTN_OUT", "0") != "0"
+                and target is getattr(module, "self_attn", None)
+            ):
+                _attn_proj = getattr(target, "o_proj", None)
+            target.forward = make_wrapper(
+                original,
+                target,
+                skip_down_recompute=(target is getattr(module, "mlp", None)),
+                skip_proj_recompute=_attn_proj,
+            )
             count += 1
     return count
 

@@ -242,20 +242,25 @@ class _ChunkScanFunction(torch.autograd.Function):
         w_f = w.reshape(BH, N, C, K)
         kd_f = kd.reshape(BH, N, C, K)
         d_f = d.reshape(BH, N)
-        states, vn_list = [], []
+        # Preallocate the per-chunk states/values and write directly into the
+        # batch views.  This removes two large stack copies per forward and
+        # skips the final state update (it is not returned by this function).
+        states = torch.empty((BH, N, K, V), device=q_s.device, dtype=dtype)
+        vn = torch.empty((BH, N, C, V), device=q_s.device, dtype=dtype)
+        states[:, 0].zero_()
         for i in range(N):
-            states.append(state)
-            vi = torch.baddbmm(
-                u_f[:, i], w_f[:, i], state, beta=1.0, alpha=-1.0
+            torch.baddbmm(
+                u_f[:, i], w_f[:, i], states[:, i], beta=1.0, alpha=-1.0,
+                out=vn[:, i],
             )
-            vn_list.append(vi)
-            state = torch.addcmul(
-                kd_f[:, i].transpose(-1, -2) @ vi,
-                state,
-                d_f[:, i][:, None, None],
-            )
-        states = torch.stack(states, dim=1)
-        vn = torch.stack(vn_list, dim=1)
+            if i + 1 < N:
+                state_prod = torch.bmm(
+                    kd_f[:, i].transpose(-1, -2), vn[:, i]
+                )
+                torch.addcmul(
+                    state_prod, states[:, i], d_f[:, i][:, None, None],
+                    out=states[:, i + 1],
+                )
         flat = lambda x: x.reshape(BH * N, *x.shape[-2:])
         out = torch.baddbmm(
             torch.bmm(flat(q_s), flat(states)), flat(intra), flat(vn)
@@ -281,33 +286,39 @@ class _ChunkScanFunction(torch.autograd.Function):
         dvn_o = torch.bmm(intra_f.transpose(1, 2), do_f).reshape(BH, N, C, V)
         dstate_o = torch.bmm(q_s_f.transpose(1, 2), do_f).reshape(BH, N, K, V)
 
-        dvn_list, dw_list, dkd_list, dd_list = [], [], [], []
-        G = torch.zeros(BH, K, V, device=u.device, dtype=u.dtype)
+        # Same recurrence as before, but write the four per-chunk gradient
+        # tensors into preallocated buffers (no stack copies, and no negative
+        # copy for dw - accumulate with positive values and negate at the end).
+        du = torch.empty((BH, N, C, V), device=u.device, dtype=u.dtype)
+        dw = torch.empty((BH, N, C, K), device=u.device, dtype=u.dtype)
+        dkd = torch.empty((BH, N, C, K), device=u.device, dtype=u.dtype)
+        dd = torch.empty((BH, N), device=u.device, dtype=u.dtype)
         kd_f = kd.reshape(BH, N, C, K)
         w_f = w.reshape(BH, N, C, K)
         d_f = d.reshape(BH, N)
+        G = torch.zeros(BH, K, V, device=u.device, dtype=u.dtype)
+        G_out = torch.empty_like(G)
+        g_scratch = torch.empty_like(G)
         for i in range(N - 1, -1, -1):
-            dvn = torch.baddbmm(
-                dvn_o[:, i], kd_f[:, i], G, beta=1.0, alpha=1.0
+            dvn = du[:, i]
+            torch.baddbmm(
+                dvn_o[:, i], kd_f[:, i], G, beta=1.0, alpha=1.0, out=dvn
             )
-            gs = torch.baddbmm(
-                torch.addcmul(
-                    dstate_o[:, i], G, d_f[:, i][:, None, None]
-                ),
-                w_f[:, i].transpose(-1, -2),
-                dvn,
-                beta=1.0,
-                alpha=-1.0,
+            torch.addcmul(
+                dstate_o[:, i], G, d_f[:, i][:, None, None], out=g_scratch
             )
-            dvn_list.append(dvn)
-            dw_list.append(dvn @ states[:, i].transpose(-1, -2))
-            dkd_list.append(vn[:, i] @ G.transpose(-1, -2))
-            dd_list.append((G * states[:, i]).sum(dim=(-2, -1)))
-            G = gs
-        du = torch.stack(dvn_list[::-1], dim=1).reshape(B, H, N, C, V)
-        dw = (-torch.stack(dw_list[::-1], dim=1)).reshape(B, H, N, C, K)
-        dkd = torch.stack(dkd_list[::-1], dim=1).reshape(B, H, N, C, K)
-        dd = torch.stack(dd_list[::-1], dim=1).reshape(B, H, N)
+            torch.baddbmm(
+                g_scratch, w_f[:, i].transpose(-1, -2), dvn, beta=1.0,
+                alpha=-1.0, out=G_out,
+            )
+            torch.bmm(dvn, states[:, i].transpose(-1, -2), out=dw[:, i])
+            torch.bmm(vn[:, i], G.transpose(-1, -2), out=dkd[:, i])
+            dd[:, i].copy_((G * states[:, i]).sum(dim=(-2, -1)))
+            G, G_out = G_out, G
+        du = du.reshape(B, H, N, C, V)
+        dw = (-dw).reshape(B, H, N, C, K)
+        dkd = dkd.reshape(B, H, N, C, K)
+        dd = dd.reshape(B, H, N)
         return dq_s, d_intra, du, dw, dkd, dd
 
 

@@ -5,6 +5,49 @@ weights, zero dropout, no bias and no DoRA/variant are routed; every other
 case returns None so the compiled PEFT forward remains authoritative.
 """
 import torch
+import threading
+from contextlib import contextmanager
+
+_SKIP_PROJ_TLS = threading.local()
+
+
+@contextmanager
+def skip_proj_recompute(proj):
+    """Arm one projection whose output is unread during a checkpoint replay."""
+    if proj is None:
+        yield
+        return
+    old = getattr(_SKIP_PROJ_TLS, "armed", None)
+    _SKIP_PROJ_TLS.armed = proj
+    try:
+        yield
+    finally:
+        _SKIP_PROJ_TLS.armed = old
+
+
+class _LoRA_WSkip(torch.autograd.Function):
+    """LoRA_W forward without the output GEMM, for an unread checkpoint output.
+
+    Backward is the ordinary LoRA_W backward: the output projection backward
+    never reads its output, only dY and the saved input/LoRA weights.
+    """
+
+    @staticmethod
+    def forward(ctx, X, W, W_quant, A, B, S, out_features):
+        ctx.custom_saved_tensors = (W, W_quant, S)
+        ctx.save_for_backward(A, B, X, None)
+        ctx.dropout_p = None
+        ctx.has_bias = False
+        ctx.fused = False
+        return X.new_empty((*X.shape[:-1], int(out_features)))
+
+    @staticmethod
+    def backward(ctx, dY):
+        from unsloth.kernels import fast_lora
+
+        grads = fast_lora.LoRA_W.backward(ctx, dY)
+        return grads[0], grads[1], grads[2], grads[3], grads[4], grads[5], None
+
 
 
 def _active_single_adapter(proj):
@@ -68,6 +111,15 @@ def _projection_fused_forward(proj, x, args, kwargs):
         return None
     if getattr(lora_b_module, "weight_fake_quantizer", None) is not None:
         return None
+    if getattr(_SKIP_PROJ_TLS, "armed", None) is proj:
+        _SKIP_PROJ_TLS.armed = None
+        out_features = getattr(proj, "out_features", None)
+        if out_features is None:
+            out_features = getattr(getattr(proj, "base_layer", None), "out_features", None)
+        if out_features is not None:
+            return fast_lora._apply(
+                _LoRA_WSkip, x, W, W_quant, A, B, S, out_features
+            )
     return fast_lora._apply(fast_lora.LoRA_W, x, W, W_quant, A, B, S)
 
 

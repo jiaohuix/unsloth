@@ -77,10 +77,17 @@ def _make_inner_forward(module, original, compiled_globals):
         batch_size, seq_len, _ = hidden.shape
 
         mixed_qkv = self.in_proj_qkv(hidden)
-        z = self.in_proj_z(hidden)
+        recompute_z = _truthy_env("UNSLOTH_SM70_GDN_RECOMPUTE_Z")
+        if recompute_z:
+            # Pass the hidden states (already saved by the other projections) and
+            # recompute the z projection inside the checkpoint on backward.  This
+            # trades one z GEMM for not keeping the large z activation per layer.
+            z = hidden
+        else:
+            z = self.in_proj_z(hidden)
+            z = z.reshape(batch_size, seq_len, -1, self.head_v_dim)
         b = self.in_proj_b(hidden)
         a = self.in_proj_a(hidden)
-        z = z.reshape(batch_size, seq_len, -1, self.head_v_dim)
 
         conv_kwargs = dict(kwargs)
         chunk_kwargs = dict(kwargs)
@@ -123,7 +130,10 @@ def _make_inner_forward(module, original, compiled_globals):
                 **chunk_kwargs,
             )
             core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
-            z_ = z.reshape(-1, self.head_v_dim)
+            if recompute_z:
+                z_ = self.in_proj_z(z).reshape(-1, self.head_v_dim)
+            else:
+                z_ = z.reshape(-1, self.head_v_dim)
             core_attn_out = self.norm(core_attn_out, z_)
             return core_attn_out.reshape(batch_size, seq_len, -1)
 
@@ -136,6 +146,7 @@ def _make_inner_forward(module, original, compiled_globals):
             a,
             use_reentrant=reentrant,
             preserve_rng_state=False,
+            determinism_check="none",
         )
         return self.out_proj(out)
 
