@@ -12,6 +12,7 @@ metrics; it does not change training semantics.
 import argparse
 import json
 import math
+from collections import defaultdict
 import os
 import random
 import subprocess
@@ -339,6 +340,9 @@ def main():
     parser.add_argument("--profile-after-steps", type=int, default=2)
     parser.add_argument("--profile-num-steps", type=int, default=1)
     parser.add_argument("--profile-with-stack", action="store_true")
+    parser.add_argument("--profile-record-shapes", action="store_true")
+    parser.add_argument("--gemm-shape-out", default=None,
+                        help="write real Linear M/N/K call counts observed during training")
     args = parser.parse_args()
     if sum(bool(x) for x in (args.load_in_4bit, args.load_in_8bit, args.rotated_int8_base, args.nvfp4_base)) > 1:
         parser.error("only one base-loading mode may be selected")
@@ -626,6 +630,40 @@ def main():
                 wrap_forward(module, label)
                 wrapped_count[label] = wrapped_count.get(label, 0) + 1
         print(json.dumps({"event": "profile_wrapped", "modules": wrapped_count}), flush=True)
+    gemm_records = None
+    if args.gemm_shape_out:
+        gemm_records = defaultdict(lambda: {"calls": 0, "total_M": 0, "M_values": set(), "dtype": None})
+        leaf_classes = {"Linear", "Linear4bit", "Linear8bitLt"}
+
+        def _gemm_pre_hook(name, mod):
+            cls_name = type(mod).__name__
+            if cls_name not in leaf_classes or hasattr(mod, "base_layer"):
+                return None
+            K = int(getattr(mod, "in_features", 0) or 0)
+            N = int(getattr(mod, "out_features", 0) or 0)
+            if K <= 0 or N <= 0:
+                return None
+
+            def hook(_mod, inputs):
+                if not inputs or not isinstance(inputs[0], torch.Tensor):
+                    return
+                x = inputs[0]
+                if x.numel() == 0:
+                    return
+                M = int(x.numel() // K)
+                key = (name, K, N)
+                rec = gemm_records[key]
+                rec["calls"] += 1
+                rec["total_M"] += M
+                rec["M_values"].add(M)
+                rec["dtype"] = str(x.dtype)
+
+            return mod.register_forward_pre_hook(hook)
+
+        for _name, _mod in trainer.model.named_modules():
+            _gemm_pre_hook(_name, _mod)
+        print(json.dumps({"event": "gemm_shape_hooks", "modules": len(gemm_records)}), flush=True)
+
     budget_callback = BudgetCallback(args.max_tokens)
     budget_callback.trainer = trainer
     trainer.add_callback(budget_callback)
@@ -633,11 +671,12 @@ def main():
         trainer.add_callback(GcSkipAfterEnableCallback(trainer, args.gc_skip_every))
 
     class SteadyProfilerCallback(TrainerCallback):
-        def __init__(self, out_dir, start_step, num_steps, with_stack=False):
+        def __init__(self, out_dir, start_step, num_steps, with_stack=False, record_shapes=False):
             self.out_dir = out_dir
             self.start_step = start_step
             self.num_steps = num_steps
             self.with_stack = with_stack
+            self.record_shapes = record_shapes
             self.prof = None
             self.table = None
 
@@ -647,7 +686,7 @@ def main():
 
                 self.prof = profile(
                     activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
-                    record_shapes=False,
+                    record_shapes=self.record_shapes,
                     profile_memory=False,
                     with_stack=self.with_stack,
                 )
@@ -672,7 +711,7 @@ def main():
         trainer.add_callback(
             SteadyProfilerCallback(
                 args.profile_dir, args.profile_after_steps, args.profile_num_steps,
-                with_stack=args.profile_with_stack,
+                with_stack=args.profile_with_stack, record_shapes=args.profile_record_shapes,
             )
         )
     train_start_unix = time.time()
@@ -820,6 +859,23 @@ def main():
     metrics_path = os.path.join(output_dir, "metrics.json")
     with open(metrics_path, "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2, ensure_ascii=False)
+    if args.gemm_shape_out and gemm_records is not None:
+        entries = []
+        for (name, K, N), rec in sorted(gemm_records.items()):
+            entries.append({
+                "module": name, "K": K, "N": N, "calls": rec["calls"],
+                "total_M": rec["total_M"], "calls_per_step": rec["calls"] / max(trainer.state.global_step, 1),
+                "M_values": sorted(rec["M_values"]), "dtype": rec["dtype"],
+            })
+        shape_payload = {
+            "optimizer_steps": trainer.state.global_step,
+            "note": "counts include checkpoint recomputation forward calls",
+            "entries": entries,
+        }
+        os.makedirs(os.path.dirname(args.gemm_shape_out) or ".", exist_ok=True)
+        with open(args.gemm_shape_out, "w", encoding="utf-8") as f:
+            json.dump(shape_payload, f, indent=2, ensure_ascii=False)
+        print(json.dumps({"event": "gemm_shapes", "path": args.gemm_shape_out, "entries": len(entries)}), flush=True)
     print(json.dumps({
         "event": "done", "metrics_path": metrics_path,
         "throughput": metrics["throughput"],
