@@ -137,17 +137,23 @@ def _make_inner_forward(module, original, compiled_globals):
             core_attn_out = self.norm(core_attn_out, z_)
             return core_attn_out.reshape(batch_size, seq_len, -1)
 
-        reentrant = _truthy_env("UNSLOTH_SM70_GDN_INNER_REENTRANT")
-        out = checkpoint(
-            inner,
-            mixed_qkv,
-            z,
-            b,
-            a,
-            use_reentrant=reentrant,
-            preserve_rng_state=False,
-            determinism_check="none",
-        )
+        skip_t = float(os.environ.get("UNSLOTH_SM70_GDN_INNER_CKPT_SKIP_T", "0") or 0)
+        if skip_t > 0 and hidden.shape[1] <= skip_t:
+            # Short batches have activation headroom; keep the full GDN core
+            # activation graph instead of replaying conv/gates/scan/norm.
+            out = inner(mixed_qkv, z, b, a)
+        else:
+            reentrant = _truthy_env("UNSLOTH_SM70_GDN_INNER_REENTRANT")
+            out = checkpoint(
+                inner,
+                mixed_qkv,
+                z,
+                b,
+                a,
+                use_reentrant=reentrant,
+                preserve_rng_state=False,
+                determinism_check="none",
+            )
         return self.out_proj(out)
 
     return forward
