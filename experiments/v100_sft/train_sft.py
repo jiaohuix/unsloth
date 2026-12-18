@@ -502,20 +502,30 @@ def main():
         train_path, tokenizer, args.max_seq_len, limit=(args.max_train_examples or None)
     )
     train_sampling = args.sampling_strategy
-    if args.sampling_strategy == "global_sort":
-        # Sort the whole training set by token length and run batches sequentially.
-        # Data, batch size, effective batch and optimizer steps are unchanged; only
-        # the order is bucketed so each micro-batch contains near-equal lengths.
-        order = sorted(range(len(dataset)), key=lambda i: lengths[i], reverse=True)
-        dataset = dataset.select(order)
-        lengths = [lengths[i] for i in order]
-        train_sampling = "sequential"
     data_time = time.perf_counter() - t_data
     n_examples = len(dataset)
     mean_len = sum(lengths) / max(n_examples, 1)
     epochs_steps = math.ceil(n_examples / max(args.micro_batch, 1) / max(args.grad_accum, 1)) * args.max_epochs
     budget_steps = max(1, int(args.max_tokens / max(mean_len * args.micro_batch * args.grad_accum, 1)))
     max_steps = min(args.max_optimizer_steps, epochs_steps, budget_steps)
+    if args.sampling_strategy == "global_sort":
+        # Preserve the unbiased sample subset of a partial epoch: randomly pick
+        # the examples that the optimizer steps will consume, then sort only that
+        # selected set by length.  This avoids selecting the longest examples in
+        # a partial-epoch run.  Data, micro/effective batch and steps are unchanged.
+        effective = max(args.micro_batch, 1) * max(args.grad_accum, 1)
+        n_used = min(n_examples, max_steps * effective)
+        rng = random.Random(args.seed)
+        perm = list(range(n_examples))
+        rng.shuffle(perm)
+        used = perm[:n_used]
+        used.sort(key=lambda i: lengths[i], reverse=True)
+        rest = perm[n_used:]
+        rest.sort(key=lambda i: lengths[i], reverse=True)
+        order = used + rest
+        dataset = dataset.select(order)
+        lengths = [lengths[i] for i in order]
+        train_sampling = "sequential"
     print(json.dumps({
         "event": "data_ready", "examples": n_examples, "mean_tokens": mean_len,
         "data_time_s": data_time, "epochs_steps": epochs_steps,
