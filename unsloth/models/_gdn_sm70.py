@@ -237,6 +237,17 @@ class _ChunkScanFunction(torch.autograd.Function):
         V = u.shape[-1]
         dtype = q_s.dtype
         BH = B * H
+        if q_s.is_cuda and dtype == torch.float16:
+            try:
+                from unsloth.models._scan_cpp import enabled, load_ext
+                if enabled():
+                    ext = load_ext()
+                    if ext is not None:
+                        out, states, vn = ext.scan_forward(q_s, intra, u, w, kd, d)
+                        ctx.save_for_backward(q_s, intra, u, w, kd, d, states, vn)
+                        return out
+            except Exception:
+                pass
         state = torch.zeros(BH, K, V, device=q_s.device, dtype=dtype)
         u_f = u.reshape(BH, N, C, V)
         w_f = w.reshape(BH, N, C, K)
@@ -276,6 +287,15 @@ class _ChunkScanFunction(torch.autograd.Function):
         V = u.shape[-1]
         BH = B * H
         M = BH * N
+        if q_s.is_cuda and q_s.dtype == torch.float16:
+            try:
+                from unsloth.models._scan_cpp import enabled, load_ext
+                if enabled():
+                    ext = load_ext()
+                    if ext is not None:
+                        return tuple(ext.scan_backward(do, q_s, intra, u, w, kd, d, states, vn))
+            except Exception:
+                pass
         do_f = do.reshape(M, C, V)
         q_s_f = q_s.reshape(M, C, K)
         intra_f = intra.reshape(M, C, C)
