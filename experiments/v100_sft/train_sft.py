@@ -44,7 +44,7 @@ def percentile(values, p):
     return values[f] + (values[c] - values[f]) * (k - f)
 
 
-def apply_selective_gc(model, kind, skip_gdn=0, gdn_core_layers=0):
+def apply_selective_gc(model, kind, skip_gdn=0, gdn_core_layers=0, gc_attn_layers=0, gc_mlp_layers=0):
     """Selective activation recomputation for Qwen3.5 decoder blocks.
 
     kind == "attn": checkpoint GDN + full-attention submodules.
@@ -78,6 +78,8 @@ def apply_selective_gc(model, kind, skip_gdn=0, gdn_core_layers=0):
 
     count = 0
     gdn_index = 0
+    attn_index = 0
+    mlp_index = 0
     for module in model.modules():
         if not type(module).__name__.endswith("DecoderLayer"):
             continue
@@ -109,6 +111,18 @@ def apply_selective_gc(model, kind, skip_gdn=0, gdn_core_layers=0):
                 targets.append(target)
         for target in targets:
             is_gdn = target is getattr(module, "linear_attn", None)
+            is_attn = target is getattr(module, "self_attn", None)
+            is_mlp = target is getattr(module, "mlp", None)
+            if is_attn:
+                this_attn = attn_index
+                attn_index += 1
+            if is_mlp:
+                this_mlp = mlp_index
+                mlp_index += 1
+            if is_attn and gc_attn_layers > 0 and this_attn >= gc_attn_layers:
+                continue
+            if is_mlp and gc_mlp_layers > 0 and this_mlp >= gc_mlp_layers:
+                continue
             if is_gdn and kind in ("attn", "gdn", "gdn_mlp"):
                 this_gdn = gdn_index
                 gdn_index += 1
@@ -327,6 +341,10 @@ def main():
     )
     parser.add_argument("--sampling-strategy", choices=["random", "group_by_length", "batch_rebalance", "global_sort"], default="random")
     parser.add_argument("--gc-skip-every", type=int, default=0)
+    parser.add_argument("--gc-attn-layers", type=int, default=0,
+                        help="with attn_mlp, checkpoint at most this many self_attn modules (0=all)")
+    parser.add_argument("--gc-mlp-layers", type=int, default=0,
+                        help="with attn_mlp, checkpoint at most this many MLP modules (0=all)")
     parser.add_argument(
         "--selective-gc", choices=["none", "attn", "attn_mlp", "mlp", "gdn", "gdn_mlp"], default="none",
         help="checkpoint only attn/GDN, MLP, or GDN per decoder layer (whole-layer GC disabled)",
@@ -575,10 +593,13 @@ def main():
 
     if args.selective_gc != "none":
         n_sel = apply_selective_gc(trainer.model, args.selective_gc,
-                                   args.selective_gc_skip_gdn, args.gdn_core_layers)
+                                   args.selective_gc_skip_gdn, args.gdn_core_layers,
+                                   args.gc_attn_layers, args.gc_mlp_layers)
         print(json.dumps({"event": "selective_gc", "kind": args.selective_gc,
                           "modules": n_sel, "skip_gdn": args.selective_gc_skip_gdn,
-                          "gdn_core_layers": args.gdn_core_layers}), flush=True)
+                          "gdn_core_layers": args.gdn_core_layers,
+                          "gc_attn_layers": args.gc_attn_layers,
+                          "gc_mlp_layers": args.gc_mlp_layers}), flush=True)
 
     if os.environ.get("UNSLOTH_SM70_GDN_INNER_CKPT", "0").strip().lower() not in ("", "0", "false", "off", "no"):
         from unsloth.models._gdn_sm70_ckpt import patch_gdn_inner_checkpoint
