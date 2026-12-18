@@ -54,7 +54,7 @@ def apply_selective_gc(model, kind, skip_gdn=0, gdn_core_layers=0):
     next ``gdn_core_layers`` checkpoint only the chunk core (projections kept),
     and the rest get the whole-GDN checkpoint.
     """
-    if kind not in ("attn", "mlp", "gdn", "gdn_mlp"):
+    if kind not in ("attn", "attn_mlp", "mlp", "gdn", "gdn_mlp"):
         raise ValueError(f"unknown selective GC kind: {kind}")
     core_state = {"active": False}
     if kind in ("attn", "gdn", "gdn_mlp") and gdn_core_layers > 0:
@@ -86,6 +86,11 @@ def apply_selective_gc(model, kind, skip_gdn=0, gdn_core_layers=0):
         targets = []
         if kind == "attn":
             for name in ("linear_attn", "self_attn"):
+                target = getattr(module, name, None)
+                if target is not None:
+                    targets.append(target)
+        elif kind == "attn_mlp":
+            for name in ("self_attn", "mlp"):
                 target = getattr(module, name, None)
                 if target is not None:
                     targets.append(target)
@@ -320,10 +325,10 @@ def main():
         help="auto lets Unsloth's SM70 detector choose (formal backend); "
              "stock/sm70_torch force an arm for controlled comparison",
     )
-    parser.add_argument("--sampling-strategy", choices=["random", "group_by_length"], default="random")
+    parser.add_argument("--sampling-strategy", choices=["random", "group_by_length", "batch_rebalance", "global_sort"], default="random")
     parser.add_argument("--gc-skip-every", type=int, default=0)
     parser.add_argument(
-        "--selective-gc", choices=["none", "attn", "mlp", "gdn", "gdn_mlp"], default="none",
+        "--selective-gc", choices=["none", "attn", "attn_mlp", "mlp", "gdn", "gdn_mlp"], default="none",
         help="checkpoint only attn/GDN, MLP, or GDN per decoder layer (whole-layer GC disabled)",
     )
     parser.add_argument("--selective-gc-skip-gdn", type=int, default=0,
@@ -478,6 +483,15 @@ def main():
     dataset, lengths = load_text_dataset(
         train_path, tokenizer, args.max_seq_len, limit=(args.max_train_examples or None)
     )
+    train_sampling = args.sampling_strategy
+    if args.sampling_strategy == "global_sort":
+        # Sort the whole training set by token length and run batches sequentially.
+        # Data, batch size, effective batch and optimizer steps are unchanged; only
+        # the order is bucketed so each micro-batch contains near-equal lengths.
+        order = sorted(range(len(dataset)), key=lambda i: lengths[i], reverse=True)
+        dataset = dataset.select(order)
+        lengths = [lengths[i] for i in order]
+        train_sampling = "sequential"
     data_time = time.perf_counter() - t_data
     n_examples = len(dataset)
     mean_len = sum(lengths) / max(n_examples, 1)
@@ -519,7 +533,7 @@ def main():
             bf16=use_bf16,
             packing=args.packing,
             pad_to_multiple_of=(args.pad_to_multiple or None),
-            train_sampling_strategy=args.sampling_strategy,
+            train_sampling_strategy=train_sampling,
             length_column_name="length",
             gradient_checkpointing=(
                 args.gradient_checkpointing == "standard" and args.selective_gc == "none"
@@ -565,6 +579,11 @@ def main():
         print(json.dumps({"event": "selective_gc", "kind": args.selective_gc,
                           "modules": n_sel, "skip_gdn": args.selective_gc_skip_gdn,
                           "gdn_core_layers": args.gdn_core_layers}), flush=True)
+
+    if os.environ.get("UNSLOTH_SM70_GDN_INNER_CKPT", "0").strip().lower() not in ("", "0", "false", "off", "no"):
+        from unsloth.models._gdn_sm70_ckpt import patch_gdn_inner_checkpoint
+        n_inner = patch_gdn_inner_checkpoint(trainer.model)
+        print(json.dumps({"event": "gdn_inner_ckpt", "modules": n_inner}), flush=True)
 
     if args.gc_skip_every > 0:
         skipped = 0
