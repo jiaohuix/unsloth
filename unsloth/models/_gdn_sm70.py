@@ -247,6 +247,7 @@ class _ChunkScanFunction(torch.autograd.Function):
         # skips the final state update (it is not returned by this function).
         states = torch.empty((BH, N, K, V), device=q_s.device, dtype=dtype)
         vn = torch.empty((BH, N, C, V), device=q_s.device, dtype=dtype)
+        state_prod = torch.empty((BH, K, V), device=q_s.device, dtype=dtype)
         states[:, 0].zero_()
         for i in range(N):
             torch.baddbmm(
@@ -254,8 +255,8 @@ class _ChunkScanFunction(torch.autograd.Function):
                 out=vn[:, i],
             )
             if i + 1 < N:
-                state_prod = torch.bmm(
-                    kd_f[:, i].transpose(-1, -2), vn[:, i]
+                torch.bmm(
+                    kd_f[:, i].transpose(-1, -2), vn[:, i], out=state_prod
                 )
                 torch.addcmul(
                     state_prod, states[:, i], d_f[:, i][:, None, None],
@@ -299,6 +300,7 @@ class _ChunkScanFunction(torch.autograd.Function):
         G = torch.zeros(BH, K, V, device=u.device, dtype=u.dtype)
         G_out = torch.empty_like(G)
         g_scratch = torch.empty_like(G)
+        dw_input = torch.empty((BH, C, K), device=u.device, dtype=u.dtype)
         for i in range(N - 1, -1, -1):
             dvn = du[:, i]
             torch.baddbmm(
@@ -311,12 +313,15 @@ class _ChunkScanFunction(torch.autograd.Function):
                 g_scratch, w_f[:, i].transpose(-1, -2), dvn, beta=1.0,
                 alpha=-1.0, out=G_out,
             )
-            torch.bmm(dvn, states[:, i].transpose(-1, -2), out=dw[:, i])
+            torch.baddbmm(
+                dw_input, dvn, states[:, i].transpose(-1, -2), beta=0.0,
+                alpha=-1.0, out=dw[:, i],
+            )
             torch.bmm(vn[:, i], G.transpose(-1, -2), out=dkd[:, i])
             dd[:, i].copy_((G * states[:, i]).sum(dim=(-2, -1)))
             G, G_out = G_out, G
         du = du.reshape(B, H, N, C, V)
-        dw = (-dw).reshape(B, H, N, C, K)
+        dw = dw.reshape(B, H, N, C, K)
         dkd = dkd.reshape(B, H, N, C, K)
         dd = dd.reshape(B, H, N)
         return dq_s, d_intra, du, dw, dkd, dd

@@ -763,9 +763,12 @@ class _InvTriangularSolvePair(torch.autograd.Function):
         Linv, X1, X2 = ctx.saved_tensors
         dR1 = torch.bmm(Linv.transpose(1, 2), dX1)
         dR2 = torch.bmm(Linv.transpose(1, 2), dX2)
-        dL = -(
-            torch.bmm(dR1, X1.transpose(1, 2))
-            + torch.bmm(dR2, X2.transpose(1, 2))
+        # beta=-1/alpha=-1 folds the final addition and negation into one
+        # baddbmm instead of a separate add + neg pass over [N,C,C].
+        dL = torch.baddbmm(
+            torch.bmm(dR1, X1.transpose(1, 2)),
+            dR2, X2.transpose(1, 2),
+            beta=-1.0, alpha=-1.0,
         )
         dL.tril_(diagonal=-1)
         return dL, dR1, dR2

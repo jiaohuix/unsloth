@@ -80,6 +80,118 @@ def _skip_down_recompute_context():
         tls.active = old
 
 
+def _make_split_attention_wrapper(orig, owner):
+    """Checkpoint the attention core after keeping q/k/v projections outside.
+
+    The full-attention checkpoint normally replays q/k/v projections as part
+    of every backward.  Those projections are linear in hidden_states, so it
+    is equivalent (and cheaper) to run them once in the forward and pass their
+    raw outputs as checkpoint inputs; replay then starts at q_norm/k_norm and
+    only recomputes RoPE, SDPA and o_proj.  Only the training, no-cache,
+    no-dropout, no-attn-weights path is eligible.
+    """
+    def wrapped(*args, **kwargs):
+        if (
+            args
+            or not owner.training
+            or not torch.is_grad_enabled()
+            or kwargs.get("output_attentions", False)
+        ):
+            return orig(*args, **kwargs)
+        hidden = kwargs.get("hidden_states")
+        position_embeddings = kwargs.get("position_embeddings")
+        attention_mask = kwargs.get("attention_mask")
+        if (
+            hidden is None
+            or position_embeddings is None
+            or kwargs.get("past_key_values") is not None
+            or getattr(owner, "attention_dropout", 0.0) not in (0, 0.0, None)
+            or not torch.is_tensor(hidden)
+        ):
+            return orig(*args, **kwargs)
+        for name in ("q_proj", "k_proj", "v_proj", "q_norm", "k_norm", "o_proj", "head_dim"):
+            if not hasattr(owner, name):
+                return orig(*args, **kwargs)
+        extra = {
+            k: v for k, v in kwargs.items()
+            if k not in ("hidden_states", "position_embeddings", "attention_mask", "past_key_values")
+        }
+        for value in extra.values():
+            if torch.is_tensor(value) and value.requires_grad:
+                return orig(*args, **kwargs)
+        try:
+            from transformers.models.qwen3_5.modeling_qwen3_5 import (
+                apply_rotary_pos_emb, eager_attention_forward, ALL_ATTENTION_FUNCTIONS,
+            )
+        except Exception:
+            return orig(*args, **kwargs)
+        input_shape = hidden.shape[:-1]
+        hidden_shape = (*input_shape, -1, owner.head_dim)
+        q_only = os.environ.get("UNSLOTH_GC_SPLIT_ATTN", "0").lower() == "q"
+        q_raw = owner.q_proj(hidden).view(*input_shape, -1, owner.head_dim * 2)
+        if not q_only:
+            k_raw = owner.k_proj(hidden)
+            v_raw = owner.v_proj(hidden)
+        cos, sin = position_embeddings
+        attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
+            owner.config._attn_implementation, eager_attention_forward
+        )
+        returned_weights = [None]
+
+        def inner_attention(qr, kr, vr):
+            query_states, gate = torch.chunk(
+                qr.view(*input_shape, -1, owner.head_dim * 2), 2, dim=-1
+            )
+            gate = gate.reshape(*input_shape, -1)
+            query_states = owner.q_norm(query_states.view(hidden_shape)).transpose(1, 2)
+            key_states = owner.k_norm(kr.view(hidden_shape)).transpose(1, 2)
+            value_states = vr.view(hidden_shape).transpose(1, 2)
+            query_states, key_states = apply_rotary_pos_emb(
+                query_states, key_states, cos, sin
+            )
+            if value_states.dtype != query_states.dtype:
+                value_states = value_states.to(query_states.dtype)
+            attn_output, attn_weights = attention_interface(
+                owner,
+                query_states,
+                key_states,
+                value_states,
+                attention_mask,
+                dropout=0.0 if not owner.training else owner.attention_dropout,
+                scaling=owner.scaling,
+                **extra,
+            )
+            returned_weights[0] = attn_weights
+            attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+            attn_output = attn_output * torch.sigmoid(gate)
+            return owner.o_proj(attn_output)
+
+        if q_only:
+            def inner(_hs, qr):
+                return inner_attention(qr, owner.k_proj(_hs), owner.v_proj(_hs))
+            out = _torch_checkpoint(
+                inner,
+                hidden,
+                q_raw,
+                use_reentrant=False,
+                determinism_check="none",
+                preserve_rng_state=os.environ.get("UNSLOTH_GC_PRESERVE_RNG", "1") != "0",
+            )
+        else:
+            out = _torch_checkpoint(
+                inner_attention,
+                q_raw,
+                k_raw,
+                v_raw,
+                use_reentrant=False,
+                determinism_check="none",
+                preserve_rng_state=os.environ.get("UNSLOTH_GC_PRESERVE_RNG", "1") != "0",
+            )
+        return out, returned_weights[0]
+
+    return wrapped
+
+
 def apply_selective_gc(model, kind, skip_gdn=0, gdn_core_layers=0, gc_attn_layers=0, gc_mlp_layers=0):
     """Selective activation recomputation for Qwen3.5 decoder blocks.
 
@@ -216,12 +328,18 @@ def apply_selective_gc(model, kind, skip_gdn=0, gdn_core_layers=0, gc_attn_layer
                 and target is getattr(module, "self_attn", None)
             ):
                 _attn_proj = getattr(target, "o_proj", None)
-            target.forward = make_wrapper(
-                original,
-                target,
-                skip_down_recompute=(target is getattr(module, "mlp", None)),
-                skip_proj_recompute=_attn_proj,
-            )
+            if (
+                target is getattr(module, "self_attn", None)
+                and os.environ.get("UNSLOTH_GC_SPLIT_ATTN", "0") != "0"
+            ):
+                target.forward = _make_split_attention_wrapper(original, target)
+            else:
+                target.forward = make_wrapper(
+                    original,
+                    target,
+                    skip_down_recompute=(target is getattr(module, "mlp", None)),
+                    skip_proj_recompute=_attn_proj,
+                )
             count += 1
     return count
 
